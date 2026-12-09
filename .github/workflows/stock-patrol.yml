@@ -42,6 +42,7 @@ jobs:
         env:
           PUBLISH_LIVE_DATA_BRANCH: '1'
           STOCK_RADAR_PASSCODE: ${{ secrets.STOCK_RADAR_PASSCODE }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           if [ -z "$STOCK_RADAR_PASSCODE" ]; then
             echo "::error::Missing repository secret STOCK_RADAR_PASSCODE!"

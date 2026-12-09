@@ -13,6 +13,7 @@ import concurrent.futures
 import datetime as dt
 import email.utils
 import json
+import os
 import pathlib
 import re
 import sys
@@ -120,8 +121,15 @@ def parse_pubdate_cn(pd_str: str) -> tuple[str, float]:
         return pd_str[:16], 0.0
 
 
-def fetch_google_rss(query: str, lang: str = "en", max_items: int = 4, max_age_hours: int = 84) -> list[dict[str, Any]]:
-    q_enc = urllib.parse.quote(f"{query} when:3d")
+NOISE_TITLE_RE = re.compile(
+    r"(Stock Price,\s*News,\s*Quote|Stock Chart|Stock Quote|Quote & Summary|Share Price Today)",
+    re.I,
+)
+
+
+def fetch_google_rss(query: str, lang: str = "en", max_items: int = 4, max_age_hours: int = 192) -> list[dict[str, Any]]:
+    win = "7d" if max_age_hours > 90 else "3d"
+    q_enc = urllib.parse.quote(f"{query} when:{win}")
     if lang == "en":
         url = f"https://news.google.com/rss/search?q={q_enc}&hl=en-US&gl=US&ceid=US:en"
     else:
@@ -134,13 +142,16 @@ def fetch_google_rss(query: str, lang: str = "en", max_items: int = 4, max_age_h
         min_ts = now_cn().timestamp() - max_age_hours * 3600
         for it in root.findall(".//item"):
             title = (it.findtext("title") or "").strip()
+            if NOISE_TITLE_RE.search(title):
+                continue
             pd_raw = (it.findtext("pubDate") or "").strip()
             pd_cn, ts = parse_pubdate_cn(pd_raw)
             if ts > 0 and ts < min_ts:
                 continue
             src = (it.findtext("source") or f"GoogleNews-{lang.upper()}").strip()
-            # Strip trailing " - SourceName" from Google News titles for cleaner translation
             clean_title = re.sub(r"\s+-\s+[^-]+$", "", title).strip() or title
+            if NOISE_TITLE_RE.search(clean_title):
+                continue
             items.append(
                 {
                     "title": clean_title,
@@ -158,7 +169,7 @@ def fetch_google_rss(query: str, lang: str = "en", max_items: int = 4, max_age_h
         return []
 
 
-def fetch_bing_rss(query: str, max_items: int = 3, max_age_hours: int = 84) -> list[dict[str, Any]]:
+def fetch_bing_rss(query: str, max_items: int = 3, max_age_hours: int = 192) -> list[dict[str, Any]]:
     q_enc = urllib.parse.quote(query)
     url = f"https://www.bing.com/news/search?q={q_enc}&format=rss"
     try:
@@ -169,6 +180,8 @@ def fetch_bing_rss(query: str, max_items: int = 3, max_age_hours: int = 84) -> l
         min_ts = now_cn().timestamp() - max_age_hours * 3600
         for it in root.findall(".//item"):
             title = (it.findtext("title") or "").strip()
+            if NOISE_TITLE_RE.search(title):
+                continue
             pd_raw = (it.findtext("pubDate") or "").strip()
             pd_cn, ts = parse_pubdate_cn(pd_raw)
             if ts > 0 and ts < min_ts:
@@ -270,21 +283,115 @@ def compute_live_ic(st: dict[str, Any], px: float) -> dict[str, Any]:
     }
 
 
-def attribute_single_anomaly(item: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
+def call_gemini_grounded_attribution(
+    item: dict[str, Any],
+    st: dict[str, Any],
+    peer_summary: str,
+    en_leads: list[dict[str, Any]],
+    zh_leads: list[dict[str, Any]],
+    anns: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Call Gemini 2.5 Flash with native Google Search Grounding (`google_search`) for multi-hop root-cause synthesis."""
+    api_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    if not api_key:
+        return None
+
+    today_str = now_cn().strftime("%Y-%m-%d %H:%M")
+    en_ctx = "\n".join(f"- [{x['source']} {x['timeCn']}] {x['title']}" for x in en_leads[:5]) or "暂无预抓英文RSS"
+    zh_ctx = "\n".join(f"- [{x['source']} {x['timeCn']}] {x['title']}" for x in zh_leads[:4]) or "暂无预抓中文RSS"
+    ann_ctx = "\n".join(f"- [{x['date']}] {x['title']}" for x in anns[:3]) or "近10日无异常公告"
+
+    prompt = f"""当前北京时间：{today_str}。你是一名顶级跨境买方投研总监。
+监控池核心股票【{st['name']} ({st['code']})】盘中触发异动：现价 {item['price']}，今日涨跌幅 {item['chgPct']:+.2f}%（5分钟变动 {item.get('delta5mPct',0):+.2f}%）。
+盘面同行对比：{peer_summary}。
+该股已知核心业务与海外政策/产业链敏感点：{st.get('exposureNote','')}
+我方深度研究核心逻辑：{st.get('coreThesis','')[:220]}
+我方估值坐标：12M基准目标价 {item['ic'].get('targetBase')}，黄金击球线 ≤{item['ic'].get('strikeZone')}，悲观底 {item['ic'].get('bearFloor')}，实时含息空间 {item['ic'].get('upsideInclDivPct')}%，实时赔率 {item['ic'].get('liveOddsRatio')}:1。清仓红线：{st.get('killSwitch','')[:140]}
+
+预抓取线索（供参考，务必用 Google Search 补充深挖）：
+英文线索：
+{en_ctx}
+中文线索：
+{zh_ctx}
+最新公告：
+{ann_ctx}
+
+请务必调用 Google Search 深入检索过去 1–14 天内与【{st['name']} / {st['code']}】及其海外政策监管、法案死线倒计时（如美国国会信函、白宫OMB名单窗口、财政部COINS规则、欧盟法案关税、集采招采、行业权威媒体如 BioSpace/FierceBiotech/Endpoints/Bloomberg/Reuters 等）相关的外网英文与中文一手动态，并解释为何该股与同行出现上述共振或分化。若确无任何公开事件，如实说明属资金面/调仓波动，严禁编造。
+
+请严格按以下 3 个标签输出精炼中文（总字数控制在 260 字以内，不要多余寒暄）：
+[CAUSE]直接点明1-2个最核心的外网悬念/隔夜新动态/国内催化及时间节点，并一句话解释与同行的分化或共振原因[/CAUSE]
+[IMPACT]对照我方深度研究底稿与击球价({item['ic'].get('strikeZone')})、实时赔率({item['ic'].get('liveOddsRatio')}:1)，定性是短期事件避险/情绪错杀可击球，还是伤及基本盘，给出明确操作建议[/IMPACT]
+[SOURCES]列出核实的2-4个具体信源媒体或机构名称，用 / 分隔[/SOURCES]"""
+
+    body_bytes = json.dumps(
+        {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "tools": [{"google_search": {}}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 900},
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    for model_name in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={urllib.parse.quote(api_key)}"
+        try:
+            req = urllib.request.Request(url, data=body_bytes, headers={"Content-Type": "application/json", "User-Agent": UA})
+            resp_raw = urllib.request.urlopen(req, timeout=24).read().decode("utf-8", errors="ignore")
+            resp = json.loads(resp_raw)
+            cand = (resp.get("candidates") or [{}])[0]
+            parts = (cand.get("content") or {}).get("parts") or []
+            full_txt = "\n".join(str(p.get("text", "")) for p in parts if p.get("text")).strip()
+            if not full_txt:
+                continue
+
+            m_cause = re.search(r"\[CAUSE\]([\s\S]*?)\[/CAUSE\]", full_txt)
+            m_imp = re.search(r"\[IMPACT\]([\s\S]*?)\[/IMPACT\]", full_txt)
+            m_src = re.search(r"\[SOURCES\]([\s\S]*?)\[/SOURCES\]", full_txt)
+            cause_txt = (m_cause.group(1).strip() if m_cause else full_txt[:360]).replace("\n", " ")
+            imp_txt = (m_imp.group(1).strip() if m_imp else "").replace("\n", " ")
+            src_txt = (m_src.group(1).strip() if m_src else "").replace("\n", " ")
+
+            g_meta = cand.get("groundingMetadata") or {}
+            g_chunks = g_meta.get("groundingChunks") or []
+            g_links: list[dict[str, str]] = []
+            for ch in g_chunks[:5]:
+                w = ch.get("web") or {}
+                if w.get("uri"):
+                    g_links.append({"title": w.get("title") or "Google Grounded Source", "link": w["uri"]})
+
+            return {
+                "model": model_name,
+                "cause": f"✨ [Gemini 联网多跳溯源] {cause_txt}",
+                "impact": imp_txt,
+                "source": src_txt or f"Gemini Google Search ({model_name})",
+                "groundedLinks": g_links,
+                "cachedAtTs": int(now_cn().timestamp()),
+                "cachedAtChgPct": item["chgPct"],
+            }
+        except Exception:
+            continue
+    return None
+
+
+def attribute_single_anomaly(
+    item: dict[str, Any],
+    st: dict[str, Any],
+    cached_prev_alert: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     en_leads: list[dict[str, Any]] = []
     zh_leads: list[dict[str, Any]] = []
     seen: set[str] = set()
 
-    for q in st.get("enQueries", [])[:2]:
-        for hit in fetch_google_rss(q, lang="en", max_items=4) + fetch_bing_rss(q, max_items=2):
+    for q in st.get("enQueries", [])[:4]:
+        for hit in fetch_google_rss(q, lang="en", max_items=3) + fetch_bing_rss(q, max_items=2):
             k = hit["title"][:45].lower()
             if k and k not in seen:
                 seen.add(k)
                 en_leads.append(hit)
 
-    zh_qs = [f"{st['name']} 异动 OR 大跌 OR 大涨 OR 政策"] + list(st.get("zhQueries", [])[:1])
-    for q in zh_qs[:2]:
-        for hit in fetch_google_rss(q, lang="zh", max_items=4) + fetch_bing_rss(q, max_items=2):
+    zh_qs = [f"{st['name']} 异动 OR 大跌 OR 大涨"] + list(st.get("zhQueries", [])[:2])
+    for q in zh_qs[:3]:
+        for hit in fetch_google_rss(q, lang="zh", max_items=3) + fetch_bing_rss(q, max_items=2):
             k = hit["title"][:40].lower()
             if k and k not in seen:
                 seen.add(k)
@@ -292,7 +399,7 @@ def attribute_single_anomaly(item: dict[str, Any], st: dict[str, Any]) -> dict[s
 
     en_leads.sort(key=lambda x: -x.get("ts", 0))
     zh_leads.sort(key=lambda x: -x.get("ts", 0))
-    en_leads = en_leads[:5]
+    en_leads = en_leads[:6]
     zh_leads = zh_leads[:5]
 
     tr_map = translate_en_titles_to_zh([x["title"] for x in en_leads])
@@ -329,14 +436,11 @@ def attribute_single_anomaly(item: dict[str, Any], st: dict[str, Any]) -> dict[s
         sources_used.append("交易所官方公告")
 
     if en_leads:
-        top_en = en_leads[0]
-        zh_t = top_en.get("titleZh") or top_en["title"]
-        cause_parts.append(f"【海外一手信源】{top_en['source']} ({top_en['timeCn']})：{zh_t}")
-        sources_used.append(top_en["source"])
-        if len(en_leads) > 1 and en_leads[1]["source"] != top_en["source"]:
-            t2 = en_leads[1]
-            cause_parts.append(f"【外媒交叉印证】{t2['source']}：{t2.get('titleZh') or t2['title']}")
-            sources_used.append(t2["source"])
+        for idx_e, ld in enumerate(en_leads[:3]):
+            zh_t = ld.get("titleZh") or ld["title"]
+            tag_e = "【海外一手信源】" if idx_e == 0 else "【外媒交叉线索】"
+            cause_parts.append(f"{tag_e}{ld['source']} ({ld['timeCn']})：{zh_t}")
+            sources_used.append(ld["source"])
 
     # Pick relevant Chinese lead (prefer ones mentioning stock name or sector keywords)
     rel_zh = [z for z in zh_leads if st["name"][:2] in z["title"] or any(w in z["title"] for w in st.get("zhQueries", [""])[0].split()[:3])]
@@ -410,6 +514,48 @@ def attribute_single_anomaly(item: dict[str, Any], st: dict[str, Any]) -> dict[s
         day_fmt = ts_now.strftime("%Y-%m-%d")
 
     alert_id = f"{day_fmt}_{st['code']}_{'DN' if chg < 0 else 'UP'}"
+    final_cause = "；".join(cause_parts)
+    final_impact = impact
+    final_source = " / ".join(dict.fromkeys(sources_used)) or "实时盘面共振与交易所公告核查"
+    ai_powered = False
+    ai_meta: dict[str, Any] = {}
+
+    # Check 3-hour Gemini Grounded cache first so 5-min ticks don't waste quota on the same stock
+    now_ts = int(ts_now.timestamp())
+    if (
+        cached_prev_alert
+        and cached_prev_alert.get("aiPowered")
+        and (now_ts - int(cached_prev_alert.get("geminiCachedAtTs") or 0) < 3 * 3600)
+        and abs(chg - _sf(cached_prev_alert.get("geminiCachedAtChgPct"))) < 2.0
+    ):
+        final_cause = cached_prev_alert.get("cause") or final_cause
+        if cached_prev_alert.get("aiImpactRaw"):
+            final_impact = f"{cached_prev_alert['aiImpactRaw']}｜最新实时赔率 {odds:.2f}:1（含息 {up_pct:+.1f}%）"
+        final_source = cached_prev_alert.get("source") or final_source
+        ai_powered = True
+        ai_meta = {
+            "aiPowered": True,
+            "aiImpactRaw": cached_prev_alert.get("aiImpactRaw", ""),
+            "groundedLinks": cached_prev_alert.get("groundedLinks", []),
+            "geminiCachedAtTs": cached_prev_alert.get("geminiCachedAtTs"),
+            "geminiCachedAtChgPct": cached_prev_alert.get("geminiCachedAtChgPct"),
+        }
+    else:
+        gem = call_gemini_grounded_attribution(item, st, peer_summary, en_leads, zh_leads, anns)
+        if gem:
+            final_cause = gem["cause"]
+            if gem.get("impact"):
+                final_impact = gem["impact"]
+            final_source = gem["source"]
+            ai_powered = True
+            ai_meta = {
+                "aiPowered": True,
+                "aiImpactRaw": gem.get("impact", ""),
+                "groundedLinks": gem.get("groundedLinks", []),
+                "geminiCachedAtTs": gem["cachedAtTs"],
+                "geminiCachedAtChgPct": gem["cachedAtChgPct"],
+            }
+
     return {
         "alertId": alert_id,
         "timestamp": ts_now.isoformat(timespec="seconds"),
@@ -427,13 +573,15 @@ def attribute_single_anomaly(item: dict[str, Any], st: dict[str, Any]) -> dict[s
         "verdict": verdict,
         "verdictLabel": verdict_label,
         "peerSummary": peer_summary,
-        "cause": "；".join(cause_parts),
-        "impact": impact,
-        "source": " / ".join(dict.fromkeys(sources_used)) or "实时盘面共振与交易所公告核查",
+        "cause": final_cause,
+        "impact": final_impact,
+        "source": final_source,
         "icSummary": f"基准目标 {tb:.2f}｜击球 ≤{sz:.2f}｜熊底 {bf:.2f}｜实时赔率 {odds:.2f}:1",
-        "enLeads": en_leads[:4],
+        "enLeads": en_leads[:5],
         "zhLeads": zh_leads[:3],
         "filings": anns[:3],
+        "aiPowered": ai_powered,
+        **ai_meta,
     }
 
 
@@ -551,11 +699,22 @@ def collect_cloud_state(
     # Prioritize downside & fresh strike entries first
     triggered_candidates.sort(key=lambda x: (0 if x["chgPct"] < 0 else 1, x["chgPct"] if x["chgPct"] < 0 else -x["chgPct"]))
 
+    prev_alert_by_key: dict[str, dict[str, Any]] = {}
+    for h in prev_history:
+        aid = h.get("alertId") or f"{str(h.get('timestamp',''))[:10]}_{h.get('code','')}"
+        prev_alert_by_key[aid] = h
+
+    today_prefix = now_cn().strftime("%Y-%m-%d")
     live_alerts: list[dict[str, Any]] = []
     if triggered_candidates:
         targets = triggered_candidates[:10]
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            futs = [ex.submit(attribute_single_anomaly, item, stocks_cfg[item["code"]]) for item in targets]
+            futs = []
+            for item in targets:
+                slot_d = str(item.get("quoteTime", ""))[:8]
+                d_fmt = f"{slot_d[:4]}-{slot_d[4:6]}-{slot_d[6:8]}" if (len(slot_d) == 8 and slot_d.isdigit()) else today_prefix
+                cand_aid = f"{d_fmt}_{item['code']}_{'DN' if item['chgPct'] < 0 else 'UP'}"
+                futs.append(ex.submit(attribute_single_anomaly, item, stocks_cfg[item["code"]], prev_alert_by_key.get(cand_aid)))
             for f in futs:
                 try:
                     live_alerts.append(f.result())
@@ -580,8 +739,10 @@ def collect_cloud_state(
     strike_list = [r for r in pool_rows if r["ic"].get("inStrikeZone")]
     strike_list.sort(key=lambda x: -_sf(x["ic"].get("liveOddsRatio")))
 
+    has_gemini = bool((os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip())
     return {
         "fetchedAt": fetched_iso,
+        "geminiEnabled": has_gemini,
         "poolCount": len(pool_rows),
         "activeAnomalyCount": len(live_alerts),
         "inStrikeCount": len(strike_list),

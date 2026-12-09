@@ -38,6 +38,7 @@ jobs:
       - name: Build AES-256-GCM encrypted static site
         env:
           STOCK_RADAR_PASSCODE: ${{ secrets.STOCK_RADAR_PASSCODE }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           if [ -z "$STOCK_RADAR_PASSCODE" ]; then

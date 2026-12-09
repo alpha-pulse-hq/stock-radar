@@ -549,7 +549,11 @@
     const enLeads = a.enLeads || [];
     const zhLeads = a.zhLeads || [];
     const filings = a.filings || [];
-    const hasDetails = enLeads.length + zhLeads.length + filings.length > 0;
+    const gLinks = a.groundedLinks || [];
+    const hasDetails = enLeads.length + zhLeads.length + filings.length + gLinks.length > 0;
+    const aiBadge = a.aiPowered
+      ? `<span style="background:rgba(139,92,246,0.22);border:1px solid #a78bfa;color:#ddd6fe;border-radius:999px;padding:1.5px 8px;font-size:11px;font-weight:800;">✨ Gemini联网深挖</span>`
+      : '';
 
     return `
       <article class="sr-alert-card v-${esc(v)}" id="alert-${esc(a.alertId || a.code)}">
@@ -559,8 +563,12 @@
             <span class="sr-code">${esc(a.code)}</span>
             <span class="sr-pill ${pillCls}">${fmtPct(chg)} · ${esc(a.price)}</span>
             <span class="${vCls}">${vIcon}${esc(a.verdictLabel)}</span>
+            ${aiBadge}
           </div>
-          <span class="txt-muted" style="font-size:11.5px;">${esc((a.tradeDate || '') + ' ' + String(a.timestamp || '').slice(11, 16))}</span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button type="button" class="sr-btn" style="padding:3px 8px;font-size:11px;" data-copy-ai="${esc(a.code)}" title="复制带盘面同行分化与已抓线索的深度追问词，可一键粘贴给 Gemini">💬 复制深度追问</button>
+            <span class="txt-muted" style="font-size:11.5px;">${esc((a.tradeDate || '') + ' ' + String(a.timestamp || '').slice(11, 16))}</span>
+          </div>
         </div>
         <div class="sr-kv"><strong>📊 盘面共振指纹：</strong>${esc(a.peerSummary || '')}</div>
         <div class="sr-kv"><strong>🔍 自动溯源归因：</strong>${esc(a.cause || '')}</div>
@@ -571,7 +579,10 @@
         </div>
         ${hasDetails ? `
           <details class="sr-leads-fold">
-            <summary>展开原始外媒英文标题与交易所公告明细（${enLeads.length} 条外媒 / ${filings.length} 条公告）</summary>
+            <summary>展开原始外媒英文标题、Google搜索信源与公告明细（${enLeads.length + gLinks.length} 条外网 / ${filings.length} 条公告）</summary>
+            ${gLinks.map(function (g) {
+              return `<div class="sr-lead-li">✨ [Gemini Grounded] <a href="${esc(g.link)}" target="_blank" rel="noopener">${esc(g.title)}</a></div>`;
+            }).join('')}
             ${enLeads.map(function (l) {
               return `<div class="sr-lead-li">🌍 [${esc(l.source)} ${esc(l.timeCn)}] <a href="${esc(l.link)}" target="_blank" rel="noopener">${esc(l.titleZh || l.title)}</a> <span class="txt-muted">(${esc(l.title)})</span></div>`;
             }).join('')}
@@ -812,7 +823,8 @@
               <div class="sr-brand-title">核心股票池盘中异动自动溯源雷达</div>
               <div class="sr-brand-meta">
                 <span><i class="sr-dot-live"></i>AES-256 私人加密终端</span>
-                <span>｜云端归因快照：${esc(String(d.fetchedAt || '').slice(5, 19).replace('T', ' '))}</span>
+                <span>｜${d.geminiEnabled ? '<strong style="color:#c4b5fd;">✨Gemini联网大脑:已激活</strong>' : '宽口径7D外媒+公告引擎(配GEMINI_API_KEY可激活AI多跳深挖)'}</span>
+                <span>｜云端快照：${esc(String(d.fetchedAt || '').slice(5, 19).replace('T', ' '))}</span>
                 ${state.lastQuoteLiveAt ? `<span>｜行情直连：${esc(state.lastQuoteLiveAt)}</span>` : ''}
                 ${state.pollSec > 0 ? `<span>｜下次刷新 <strong id="srCountdown" style="color:#93c5fd;">${m}:${s}</strong></span>` : '<span>｜自动刷新已暂停</span>'}
               </div>
@@ -997,6 +1009,23 @@
         const c = tr.getAttribute('data-exp-code');
         state.expandedPoolCodes[c] = !state.expandedPoolCodes[c];
         renderApp();
+      };
+    });
+
+    root.querySelectorAll('[data-copy-ai]').forEach(function (btn) {
+      btn.onclick = async function (e) {
+        e.stopPropagation();
+        const c = btn.getAttribute('data-copy-ai');
+        const allA = [].concat((state.data && state.data.liveAlerts) || [], (state.data && state.data.alertHistory) || []);
+        const a = allA.find(function (x) { return x.code === c; });
+        if (!a) return;
+        const prompt = `请用 Google Search 深度检索外网英文一手信息（包括美国国会/OMB/财政部法案与截止日倒计时、欧盟政策、BioSpace/Bloomberg/Reuters 等行业权威媒体）与国内公告，解释今天【${a.name} (${a.code})】盘中异动 (${fmtPct(a.chgPct)}，现价 ${a.price}) 的真实原因：\n- 盘面同行分化：${a.peerSummary}\n- 雷达已抓线索：${a.cause}\n- 我方估值与击球锚：${a.icSummary}\n请重点回答：1) 外网隔夜新动态与逼近的政策事件死线是什么？2) 为什么该股与同行出现上述分化/共振？3) 属于短期事件避险/错杀还是伤及基本盘？`;
+        try {
+          await navigator.clipboard.writeText(prompt);
+          showToast('💬 已复制深度追问词，可直接粘贴给 Gemini / Antigravity');
+        } catch (err) {
+          showToast('复制失败，请手动选中复制');
+        }
       };
     });
   }
