@@ -213,12 +213,15 @@ def translate_en_titles_to_zh(titles: list[str]) -> dict[str, str]:
         qs = "&".join(f"q={urllib.parse.quote(t[:220])}" for t in uniq[:12])
         url = f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=en&tl=zh-CN&{qs}"
         req = urllib.request.Request(url, headers={"User-Agent": UA})
-        data = json.loads(urllib.request.urlopen(req, timeout=5).read().decode("utf-8", errors="ignore"))
-        if isinstance(data, list) and len(data) == len(uniq[:12]):
-            for orig, tr in zip(uniq[:12], data):
-                zh = tr[0] if isinstance(tr, list) and tr else str(tr)
-                if zh:
-                    out[orig] = zh.strip()
+        data = json.loads(urllib.request.urlopen(req, timeout=9).read().decode("utf-8", errors="ignore"))
+        if isinstance(data, list):
+            if len(uniq[:12]) == 1 and data and isinstance(data[0], str):
+                out[uniq[0]] = data[0].strip()
+            elif len(data) == len(uniq[:12]):
+                for orig, tr in zip(uniq[:12], data):
+                    zh = tr[0] if isinstance(tr, list) and tr else str(tr)
+                    if zh:
+                        out[orig] = zh.strip()
     except Exception:
         pass
     return out
@@ -382,12 +385,24 @@ def attribute_single_anomaly(
     zh_leads: list[dict[str, Any]] = []
     seen: set[str] = set()
 
+    per_query_buckets: list[list[dict[str, Any]]] = []
     for q in st.get("enQueries", [])[:4]:
-        for hit in fetch_google_rss(q, lang="en", max_items=3) + fetch_bing_rss(q, max_items=2):
+        q_hits = fetch_google_rss(q, lang="en", max_items=3) + fetch_bing_rss(q, max_items=2)
+        q_hits.sort(key=lambda x: -x.get("ts", 0))
+        bucket: list[dict[str, Any]] = []
+        for hit in q_hits:
             k = hit["title"][:45].lower()
             if k and k not in seen:
                 seen.add(k)
-                en_leads.append(hit)
+                bucket.append(hit)
+        if bucket:
+            per_query_buckets.append(bucket)
+
+    # Round-robin across distinct query buckets first so multi-thread catalysts (e.g. BIOSECURE + COINS Act) both appear in top 3!
+    for round_idx in range(3):
+        for b in per_query_buckets:
+            if round_idx < len(b):
+                en_leads.append(b[round_idx])
 
     zh_qs = [f"{st['name']} 异动 OR 大跌 OR 大涨"] + list(st.get("zhQueries", [])[:2])
     for q in zh_qs[:3]:
@@ -397,7 +412,6 @@ def attribute_single_anomaly(
                 seen.add(k)
                 zh_leads.append(hit)
 
-    en_leads.sort(key=lambda x: -x.get("ts", 0))
     zh_leads.sort(key=lambda x: -x.get("ts", 0))
     en_leads = en_leads[:6]
     zh_leads = zh_leads[:5]
