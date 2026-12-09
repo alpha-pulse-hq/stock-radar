@@ -1,0 +1,51 @@
+name: 5-Minute Intraday Anomaly Attribution Patrol
+
+on:
+  schedule:
+    # Staggered triggers across A-share & HK trading hours (UTC 00:35 - 08:15 Mon-Fri = 08:35 - 16:15 Beijing Time)
+    - cron: '5,25,45 0-8 * * 1-5'
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: 'Number of 5-minute patrol checks in this shift (48 = 4 hours)'
+        required: false
+        default: '48'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "stock-anomaly-patrol"
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+jobs:
+  patrol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 260
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install cryptography
+        run: pip install --quiet cryptography
+
+      - name: Run 5-minute encrypted quote & root-cause attribution shift
+        env:
+          PUBLISH_LIVE_DATA_BRANCH: '1'
+          STOCK_RADAR_PASSCODE: ${{ secrets.STOCK_RADAR_PASSCODE }}
+        run: |
+          if [ -z "$STOCK_RADAR_PASSCODE" ]; then
+            echo "::error::Missing repository secret STOCK_RADAR_PASSCODE!"
+            exit 1
+          fi
+          ITERS="${{ github.event.inputs.iterations || '48' }}"
+          python server/patrol_daemon.py --iterations "$ITERS" --interval-sec 300

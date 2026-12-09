@@ -1,0 +1,616 @@
+# -*- coding: utf-8 -*-
+"""
+Zero-Gangtise Cloud & Local 5-Minute Stock Pool Anomaly Engine.
+- Decrypts `data/exposure_map.enc.json` in memory using `STOCK_RADAR_PASSCODE` (falls back to local `build_map()` only on local PC).
+- Fetches batch real-time quotes (`qt.gtimg.cn`) for all pool stocks + same-niche peers + market benchmarks.
+- Computes daily % move, 5-minute rapid move (`delta5mPct`), peer divergence, and live Buy-Side IC Strike-Zone / Odds metrics.
+- Automatically harvests overseas English RSS (Google News + Bing News) + Chinese News + Official Exchange Filings for triggered stocks,
+  auto-translates English headlines to Chinese, synthesizes structured attribution cards, and merges into persistent `alertHistory`.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import datetime as dt
+import email.utils
+import json
+import pathlib
+import re
+import sys
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from typing import Any
+
+SERVER_DIR = pathlib.Path(__file__).resolve().parent
+PROJECT_ROOT = SERVER_DIR.parent
+sys.path.insert(0, str(SERVER_DIR))
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from crypto_vault import decrypt_json, get_passcode  # noqa: E402
+
+TZ_CN = dt.timezone(dt.timedelta(hours=8))
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+ENC_MAP_FILE = PROJECT_ROOT / "data" / "exposure_map.enc.json"
+ENC_SEED_HIST_FILE = PROJECT_ROOT / "data" / "seed_history.enc.json"
+
+
+def _sf(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except Exception:
+        return default
+
+
+def now_cn() -> dt.datetime:
+    return dt.datetime.now(TZ_CN)
+
+
+def load_exposure_map_secure(passcode: str) -> dict[str, Any]:
+    if ENC_MAP_FILE.exists():
+        env = json.loads(ENC_MAP_FILE.read_text(encoding="utf-8"))
+        return decrypt_json(env, passcode)
+    # Local fallback on developer PC if encrypted map hasn't been generated yet
+    from build_exposure_map import build_map
+    return build_map()
+
+
+def load_seed_history_secure(passcode: str) -> list[dict[str, Any]]:
+    if ENC_SEED_HIST_FILE.exists():
+        try:
+            env = json.loads(ENC_SEED_HIST_FILE.read_text(encoding="utf-8"))
+            res = decrypt_json(env, passcode)
+            return res if isinstance(res, list) else []
+        except Exception:
+            return []
+    return []
+
+
+def fetch_batch_quotes(symbols: list[str]) -> dict[str, dict[str, Any]]:
+    uniq = sorted({s for s in symbols if s})
+    out: dict[str, dict[str, Any]] = {}
+    chunk_size = 55
+    for i in range(0, len(uniq), chunk_size):
+        chunk = uniq[i : i + chunk_size]
+        url = "https://qt.gtimg.cn/q=" + ",".join(chunk)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            raw = urllib.request.urlopen(req, timeout=8).read().decode("gbk", errors="ignore")
+        except Exception:
+            continue
+        for line in raw.splitlines():
+            if "=" not in line or "~" not in line:
+                continue
+            lhs, rhs = line.split("=", 1)
+            sym = lhs.strip().replace("v_", "")
+            parts = rhs.strip().strip('";').split("~")
+            if len(parts) < 35:
+                continue
+            px = _sf(parts[3])
+            prev = _sf(parts[4])
+            chg_pct = _sf(parts[32])
+            if px <= 0 and prev > 0:
+                px = prev
+                chg_pct = 0.0
+            out[sym] = {
+                "symbol": sym,
+                "name": parts[1].strip(),
+                "codeRaw": parts[2].strip(),
+                "price": px,
+                "prevClose": prev,
+                "open": _sf(parts[5]),
+                "high": _sf(parts[33]),
+                "low": _sf(parts[34]),
+                "chgPct": chg_pct,
+                "quoteTime": parts[30].strip(),
+            }
+    return out
+
+
+def parse_pubdate_cn(pd_str: str) -> tuple[str, float]:
+    if not pd_str:
+        return "", 0.0
+    try:
+        pdt = email.utils.parsedate_to_datetime(pd_str)
+        if pdt.tzinfo is None:
+            pdt = pdt.replace(tzinfo=dt.timezone.utc)
+        pdt_cn = pdt.astimezone(TZ_CN)
+        return pdt_cn.strftime("%m-%d %H:%M"), pdt_cn.timestamp()
+    except Exception:
+        return pd_str[:16], 0.0
+
+
+def fetch_google_rss(query: str, lang: str = "en", max_items: int = 4, max_age_hours: int = 84) -> list[dict[str, Any]]:
+    q_enc = urllib.parse.quote(f"{query} when:3d")
+    if lang == "en":
+        url = f"https://news.google.com/rss/search?q={q_enc}&hl=en-US&gl=US&ceid=US:en"
+    else:
+        url = f"https://news.google.com/rss/search?q={q_enc}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        raw = urllib.request.urlopen(req, timeout=7).read()
+        root = ET.fromstring(raw)
+        items: list[dict[str, Any]] = []
+        min_ts = now_cn().timestamp() - max_age_hours * 3600
+        for it in root.findall(".//item"):
+            title = (it.findtext("title") or "").strip()
+            pd_raw = (it.findtext("pubDate") or "").strip()
+            pd_cn, ts = parse_pubdate_cn(pd_raw)
+            if ts > 0 and ts < min_ts:
+                continue
+            src = (it.findtext("source") or f"GoogleNews-{lang.upper()}").strip()
+            # Strip trailing " - SourceName" from Google News titles for cleaner translation
+            clean_title = re.sub(r"\s+-\s+[^-]+$", "", title).strip() or title
+            items.append(
+                {
+                    "title": clean_title,
+                    "source": src,
+                    "timeCn": pd_cn,
+                    "ts": ts,
+                    "lang": lang,
+                    "link": (it.findtext("link") or "").strip(),
+                }
+            )
+            if len(items) >= max_items:
+                break
+        return items
+    except Exception:
+        return []
+
+
+def fetch_bing_rss(query: str, max_items: int = 3, max_age_hours: int = 84) -> list[dict[str, Any]]:
+    q_enc = urllib.parse.quote(query)
+    url = f"https://www.bing.com/news/search?q={q_enc}&format=rss"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        raw = urllib.request.urlopen(req, timeout=7).read()
+        root = ET.fromstring(raw)
+        items: list[dict[str, Any]] = []
+        min_ts = now_cn().timestamp() - max_age_hours * 3600
+        for it in root.findall(".//item"):
+            title = (it.findtext("title") or "").strip()
+            pd_raw = (it.findtext("pubDate") or "").strip()
+            pd_cn, ts = parse_pubdate_cn(pd_raw)
+            if ts > 0 and ts < min_ts:
+                continue
+            has_zh = len(re.findall(r"[\u4e00-\u9fff]", title)) >= 2
+            items.append(
+                {
+                    "title": title,
+                    "source": "BingNews",
+                    "timeCn": pd_cn,
+                    "ts": ts,
+                    "lang": "zh" if has_zh else "en",
+                    "link": (it.findtext("link") or "").strip(),
+                }
+            )
+            if len(items) >= max_items:
+                break
+        return items
+    except Exception:
+        return []
+
+
+def translate_en_titles_to_zh(titles: list[str]) -> dict[str, str]:
+    uniq = [t for t in dict.fromkeys(titles) if t and len(re.findall(r"[\u4e00-\u9fff]", t)) < 3]
+    if not uniq:
+        return {}
+    out: dict[str, str] = {}
+    try:
+        qs = "&".join(f"q={urllib.parse.quote(t[:220])}" for t in uniq[:12])
+        url = f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=en&tl=zh-CN&{qs}"
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        data = json.loads(urllib.request.urlopen(req, timeout=5).read().decode("utf-8", errors="ignore"))
+        if isinstance(data, list) and len(data) == len(uniq[:12]):
+            for orig, tr in zip(uniq[:12], data):
+                zh = tr[0] if isinstance(tr, list) and tr else str(tr)
+                if zh:
+                    out[orig] = zh.strip()
+    except Exception:
+        pass
+    return out
+
+
+def fetch_eastmoney_announcements(code: str, max_items: int = 3) -> list[dict[str, str]]:
+    c = code.upper()
+    num = c.split(".")[0]
+    ann_type = "HK" if c.endswith(".HK") else "A"
+    if ann_type == "HK":
+        num = num.zfill(5)
+    url = (
+        f"https://np-anotice-stock.eastmoney.com/api/security/ann"
+        f"?sr=-1&page_size={max_items}&page_index=1&ann_type={ann_type}&stock_list={num}"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        raw = urllib.request.urlopen(req, timeout=6).read().decode("utf-8", errors="ignore")
+        obj = json.loads(raw)
+        rows = (obj.get("data") or {}).get("list") or []
+        cutoff_date = (now_cn() - dt.timedelta(days=10)).strftime("%Y-%m-%d")
+        out: list[dict[str, str]] = []
+        for r in rows[:max_items]:
+            nd = str(r.get("notice_date", ""))[:10]
+            out.append(
+                {
+                    "date": nd,
+                    "isRecent": nd >= cutoff_date,
+                    "title": str(r.get("title", "")).strip(),
+                }
+            )
+        return out
+    except Exception:
+        return []
+
+
+def compute_live_ic(st: dict[str, Any], px: float) -> dict[str, Any]:
+    tb = _sf(st.get("targetBase"))
+    sz = _sf(st.get("strikeZone"))
+    bf = _sf(st.get("bearFloor"))
+    tu = _sf(st.get("targetBull"))
+    dps = _sf(st.get("dpsN12m"))
+    bby = _sf(st.get("buybackYieldPct")) / 100.0
+    if px <= 0 or tb <= 0:
+        return {}
+    up_pct = ((tb - px + dps) / px + bby) * 100.0
+    dn_pct = ((px - bf) / px) * 100.0 if bf > 0 else 0.0
+    eff_dn = max(8.0, dn_pct)
+    odds = round(max(0.0, up_pct) / eff_dn, 2) if up_pct > 0 else 0.0
+    dist_to_strike = round((px - sz) / sz * 100.0, 2) if sz > 0 else None
+    return {
+        "targetBase": tb,
+        "strikeZone": sz,
+        "bearFloor": bf,
+        "targetBull": tu,
+        "dpsN12m": dps,
+        "inStrikeZone": bool(sz > 0 and px <= sz),
+        "distToStrikePct": dist_to_strike,
+        "upsideInclDivPct": round(up_pct, 2),
+        "downsideToBearPct": round(-dn_pct, 2),
+        "liveOddsRatio": odds,
+    }
+
+
+def attribute_single_anomaly(item: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
+    en_leads: list[dict[str, Any]] = []
+    zh_leads: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for q in st.get("enQueries", [])[:2]:
+        for hit in fetch_google_rss(q, lang="en", max_items=4) + fetch_bing_rss(q, max_items=2):
+            k = hit["title"][:45].lower()
+            if k and k not in seen:
+                seen.add(k)
+                en_leads.append(hit)
+
+    zh_qs = [f"{st['name']} 异动 OR 大跌 OR 大涨 OR 政策"] + list(st.get("zhQueries", [])[:1])
+    for q in zh_qs[:2]:
+        for hit in fetch_google_rss(q, lang="zh", max_items=4) + fetch_bing_rss(q, max_items=2):
+            k = hit["title"][:40].lower()
+            if k and k not in seen:
+                seen.add(k)
+                zh_leads.append(hit)
+
+    en_leads.sort(key=lambda x: -x.get("ts", 0))
+    zh_leads.sort(key=lambda x: -x.get("ts", 0))
+    en_leads = en_leads[:5]
+    zh_leads = zh_leads[:5]
+
+    tr_map = translate_en_titles_to_zh([x["title"] for x in en_leads])
+    for x in en_leads:
+        x["titleZh"] = tr_map.get(x["title"], x["title"])
+
+    anns = fetch_eastmoney_announcements(st["code"], max_items=3)
+    recent_anns = [a for a in anns if a.get("isRecent")]
+
+    # Synthesize clear Chinese Cause + Buy-Side Verdict
+    chg = item["chgPct"]
+    px = item["price"]
+    ic = item["ic"]
+    peers_txt = "、".join(f"{p['name']}{p['chgPct']:+.1f}%" for p in item["peersDetail"][:4]) or "无直接A/H同业"
+    peer_summary = f"同行均值 {item['peerAvgChgPct']:+.2f}%（偏离 {item['relVsPeersPct']:+.2f}pct｜{peers_txt}）"
+
+    cause_parts: list[str] = []
+    sources_used: list[str] = []
+
+    risk_ann = next(
+        (a for a in recent_anns if any(w in a["title"] for w in ("减持", "立案", "调查", "警示", "下修", "亏损", "终止", "诉讼", "质押", "问询"))),
+        None,
+    )
+    pos_ann = next(
+        (a for a in recent_anns if any(w in a["title"] for w in ("预增", "回购", "增持", "中标", "分红", "获批", "增长", "合同"))),
+        None,
+    )
+
+    if risk_ann:
+        cause_parts.append(f"【公司公告触发】{risk_ann['date']} 披露《{risk_ann['title']}》")
+        sources_used.append("交易所官方公告")
+    elif pos_ann and chg > 0:
+        cause_parts.append(f"【公司公告催化】{pos_ann['date']} 披露《{pos_ann['title']}》")
+        sources_used.append("交易所官方公告")
+
+    if en_leads:
+        top_en = en_leads[0]
+        zh_t = top_en.get("titleZh") or top_en["title"]
+        cause_parts.append(f"【海外一手信源】{top_en['source']} ({top_en['timeCn']})：{zh_t}")
+        sources_used.append(top_en["source"])
+        if len(en_leads) > 1 and en_leads[1]["source"] != top_en["source"]:
+            t2 = en_leads[1]
+            cause_parts.append(f"【外媒交叉印证】{t2['source']}：{t2.get('titleZh') or t2['title']}")
+            sources_used.append(t2["source"])
+
+    # Pick relevant Chinese lead (prefer ones mentioning stock name or sector keywords)
+    rel_zh = [z for z in zh_leads if st["name"][:2] in z["title"] or any(w in z["title"] for w in st.get("zhQueries", [""])[0].split()[:3])]
+    pick_zh = (rel_zh or zh_leads)[:1]
+    if pick_zh:
+        z0 = pick_zh[0]
+        cause_parts.append(f"【国内资讯线索】{z0['source']} ({z0['timeCn']})：{z0['title']}")
+        sources_used.append(z0["source"])
+
+    if not recent_anns:
+        cause_parts.append("【公告排查】近10日无突发异常公告")
+    elif not risk_ann and not pos_ann:
+        cause_parts.append(f"【近期常规公告】{recent_anns[0]['date']}《{recent_anns[0]['title'][:36]}》")
+
+    if not en_leads and not rel_zh and not risk_ann and not pos_ann:
+        if abs(item["peerAvgChgPct"]) >= 1.6:
+            cause_parts.insert(0, "【板块资金共振】同生态位可比公司同步异动，属行业风格/机构篮子调仓共振")
+        else:
+            cause_parts.insert(0, "【资金面波动】暂未检出确切公开突发利空/利好，倾向机构席位调仓或流动性波动")
+
+    # Buy-Side Verdict (`strike` | `watch` | `risk`)
+    ccy_u = "港元" if st["code"].endswith(".HK") else "元"
+    sz = _sf(ic.get("strikeZone"))
+    tb = _sf(ic.get("targetBase"))
+    bf = _sf(ic.get("bearFloor"))
+    odds = _sf(ic.get("liveOddsRatio"))
+    up_pct = _sf(ic.get("upsideInclDivPct"))
+
+    if risk_ann or (bf > 0 and px < bf * 0.97 and chg <= -3.5):
+        verdict = "risk"
+        verdict_label = "风险预警 · 核查止损红线"
+        impact = (
+            f"现价 {px:.2f}{ccy_u} 伴随负面事件或跌穿悲观底线（{bf:.2f}{ccy_u}），请立即对照清仓红线核查：{st.get('killSwitch','')[:95]}"
+        )
+    elif ic.get("inStrikeZone") and chg < 0:
+        verdict = "strike"
+        is_fresh = item["prevClose"] > sz
+        verdict_label = "情绪错杀 · 新跌入黄金击球区" if is_fresh else "黄金击球区内再下探 · 高赔率窗口"
+        impact = (
+            f"基本面暴露辨析：{st.get('exposureNote','')[:88]}｜"
+            f"现价 {px:.2f}{ccy_u} ≤ 黄金击球锚 {sz:.2f}{ccy_u}（12M基准目标 {tb:.2f}{ccy_u}），"
+            f"实时含息空间 {up_pct:+.1f}%，不对称赔率升至 {odds:.2f} : 1。"
+        )
+    elif chg >= 3.5 and tb > 0 and px >= tb * 0.98:
+        verdict = "watch"
+        verdict_label = "大涨兑现目标锚 · 切忌追高"
+        impact = (
+            f"大涨后现价 {px:.2f}{ccy_u} 已触达/越过深度库 12M 基准目标价 {tb:.2f}{ccy_u}（实时含息空间 {up_pct:+.1f}%，赔率 {odds:.2f}:1），"
+            f"风险收益比不支持追涨，持仓可逢高分批兑现波段。"
+        )
+    elif chg < 0:
+        verdict = "watch"
+        gap_txt = f"距黄金击球锚 ≤{sz:.2f}{ccy_u} 尚差 {((px-sz)/px*100):.1f}%" if sz > 0 and px > sz else ""
+        verdict_label = "下跌溯源 · 持仓观察静待击球"
+        impact = (
+            f"基本面暴露辨析：{st.get('exposureNote','')[:85]}｜"
+            f"现价 {px:.2f}{ccy_u}（{gap_txt}，实时赔率 {odds:.2f}:1），未触及止损红线，耐心等待击球价再加仓。"
+        )
+    else:
+        verdict = "watch"
+        verdict_label = "景气异动上行 · 持仓享受修复"
+        impact = (
+            f"现价 {px:.2f}{ccy_u} 距 12M 基准目标价 {tb:.2f}{ccy_u} 仍有 {up_pct:+.1f}% 含息空间（赔率 {odds:.2f}:1），核心逻辑兑现中。"
+        )
+
+    ts_now = now_cn()
+    slot_day = str(item.get("quoteTime", ""))[:8]
+    if len(slot_day) == 8 and slot_day.isdigit():
+        day_fmt = f"{slot_day[:4]}-{slot_day[4:6]}-{slot_day[6:8]}"
+    else:
+        day_fmt = ts_now.strftime("%Y-%m-%d")
+
+    alert_id = f"{day_fmt}_{st['code']}_{'DN' if chg < 0 else 'UP'}"
+    return {
+        "alertId": alert_id,
+        "timestamp": ts_now.isoformat(timespec="seconds"),
+        "tradeDate": day_fmt,
+        "code": st["code"],
+        "name": st["name"],
+        "sector": st.get("sector", ""),
+        "price": f"{px:.2f} {'港元' if st['code'].endswith('.HK') else '元'}",
+        "priceNum": px,
+        "chgPct": chg,
+        "delta5mPct": item.get("delta5mPct", 0.0),
+        "peerAvgChgPct": item["peerAvgChgPct"],
+        "relVsPeersPct": item["relVsPeersPct"],
+        "triggers": item["triggers"],
+        "verdict": verdict,
+        "verdictLabel": verdict_label,
+        "peerSummary": peer_summary,
+        "cause": "；".join(cause_parts),
+        "impact": impact,
+        "source": " / ".join(dict.fromkeys(sources_used)) or "实时盘面共振与交易所公告核查",
+        "icSummary": f"基准目标 {tb:.2f}｜击球 ≤{sz:.2f}｜熊底 {bf:.2f}｜实时赔率 {odds:.2f}:1",
+        "enLeads": en_leads[:4],
+        "zhLeads": zh_leads[:3],
+        "filings": anns[:3],
+    }
+
+
+def collect_cloud_state(
+    passcode: str | None = None,
+    prev_state: dict[str, Any] | None = None,
+    abs_pct: float = 3.5,
+    rel_pct: float = 3.0,
+    rapid_5m_pct: float = 2.0,
+) -> dict[str, Any]:
+    pw = get_passcode(passcode)
+    exp = load_exposure_map_secure(pw)
+    stocks_cfg: dict[str, dict[str, Any]] = exp["stocks"]
+
+    prev_prices: dict[str, float] = {}
+    prev_history: list[dict[str, Any]] = []
+    if prev_state and isinstance(prev_state, dict):
+        for s in prev_state.get("pool", []):
+            if s.get("code") and _sf(s.get("price")) > 0:
+                prev_prices[s["code"]] = _sf(s["price"])
+        prev_history = list(prev_state.get("alertHistory") or [])
+    if not prev_history:
+        prev_history = load_seed_history_secure(pw)
+
+    bench_syms = ["sh000300", "sz399006", "hkHSI"]
+    all_syms = list(bench_syms)
+    for st in stocks_cfg.values():
+        all_syms.append(st["quoteSymbol"])
+        all_syms.extend(st.get("peerSymbols", []))
+
+    quotes = fetch_batch_quotes(all_syms)
+    fetched_iso = now_cn().isoformat(timespec="seconds")
+
+    benchmarks = [
+        {
+            "symbol": sym,
+            "name": {"sh000300": "沪深300", "sz399006": "创业板指", "hkHSI": "恒生指数"}.get(sym, sym),
+            "price": quotes.get(sym, {}).get("price", 0.0),
+            "chgPct": quotes.get(sym, {}).get("chgPct", 0.0),
+            "quoteTime": quotes.get(sym, {}).get("quoteTime", ""),
+        }
+        for sym in bench_syms
+    ]
+
+    pool_rows: list[dict[str, Any]] = []
+    triggered_candidates: list[dict[str, Any]] = []
+
+    for code, st in stocks_cfg.items():
+        q = quotes.get(st["quoteSymbol"])
+        if not q or q["price"] <= 0:
+            continue
+        px = q["price"]
+        prev_c = q["prevClose"]
+        chg = q["chgPct"]
+        old_5m_px = prev_prices.get(code, 0.0)
+        delta_5m = round((px - old_5m_px) / old_5m_px * 100.0, 2) if old_5m_px > 0 else 0.0
+
+        peer_rows = []
+        for ps in st.get("peerSymbols", []):
+            pq = quotes.get(ps)
+            if pq and pq["price"] > 0:
+                peer_rows.append({"symbol": ps, "name": pq["name"], "chgPct": pq["chgPct"]})
+        peer_avg = round(sum(p["chgPct"] for p in peer_rows) / len(peer_rows), 2) if peer_rows else 0.0
+        rel_alpha = round(chg - peer_avg, 2) if peer_rows else chg
+
+        ic = compute_live_ic(st, px)
+        sz = _sf(ic.get("strikeZone"))
+        bf = _sf(ic.get("bearFloor"))
+
+        triggers: list[str] = []
+        if chg <= -abs_pct:
+            triggers.append(f"大跌 {chg:+.2f}%")
+        elif chg >= abs_pct:
+            triggers.append(f"大涨 {chg:+.2f}%")
+
+        if abs(delta_5m) >= rapid_5m_pct:
+            triggers.append(f"5分钟急动 {delta_5m:+.2f}%")
+
+        if peer_rows and abs(rel_alpha) >= rel_pct and abs(chg) >= 2.2:
+            triggers.append(f"背离同行 {rel_alpha:+.2f}pct")
+
+        if sz > 0 and px <= sz and prev_c > sz:
+            triggers.append(f"新破击球线 ≤{sz:.2f}")
+        elif sz > 0 and px <= sz and chg <= -2.0:
+            triggers.append(f"击球区内下探 {chg:+.2f}%")
+
+        if bf > 0 and px <= bf * 1.02 and chg <= -1.5:
+            triggers.append(f"逼近熊底 {bf:.2f}")
+
+        row = {
+            "code": code,
+            "name": st["name"],
+            "quoteSymbol": st["quoteSymbol"],
+            "sector": st.get("sector", ""),
+            "groupTag": st.get("groupTag", ""),
+            "price": px,
+            "prevClose": prev_c,
+            "chgPct": chg,
+            "delta5mPct": delta_5m,
+            "quoteTime": q["quoteTime"],
+            "peerAvgChgPct": peer_avg,
+            "relVsPeersPct": rel_alpha,
+            "peersDetail": peer_rows,
+            "peerSymbols": st.get("peerSymbols", []),
+            "ic": ic,
+            "triggers": triggers,
+            "exposureNote": st.get("exposureNote", ""),
+            "coreThesis": st.get("coreThesis", ""),
+            "killSwitch": st.get("killSwitch", ""),
+        }
+        pool_rows.append(row)
+        if triggers:
+            triggered_candidates.append(row)
+
+    # Prioritize downside & fresh strike entries first
+    triggered_candidates.sort(key=lambda x: (0 if x["chgPct"] < 0 else 1, x["chgPct"] if x["chgPct"] < 0 else -x["chgPct"]))
+
+    live_alerts: list[dict[str, Any]] = []
+    if triggered_candidates:
+        targets = triggered_candidates[:10]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(attribute_single_anomaly, item, stocks_cfg[item["code"]]) for item in targets]
+            for f in futs:
+                try:
+                    live_alerts.append(f.result())
+                except Exception:
+                    continue
+
+    # Merge live_alerts into persistent multi-day alertHistory (dedup by alertId or sessionSlot+code)
+    hist_by_key: dict[str, dict[str, Any]] = {}
+    for h in prev_history:
+        aid = h.get("alertId") or f"{str(h.get('timestamp',''))[:10]}_{h.get('code','')}"
+        hist_by_key[aid] = h
+    for la in live_alerts:
+        hist_by_key[la["alertId"]] = la
+
+    merged_history = sorted(
+        hist_by_key.values(),
+        key=lambda x: str(x.get("timestamp", "")),
+        reverse=True,
+    )[:400]
+
+    pool_rows.sort(key=lambda x: x["chgPct"])
+    strike_list = [r for r in pool_rows if r["ic"].get("inStrikeZone")]
+    strike_list.sort(key=lambda x: -_sf(x["ic"].get("liveOddsRatio")))
+
+    return {
+        "fetchedAt": fetched_iso,
+        "poolCount": len(pool_rows),
+        "activeAnomalyCount": len(live_alerts),
+        "inStrikeCount": len(strike_list),
+        "thresholds": {"absPct": abs_pct, "relPct": rel_pct, "rapid5mPct": rapid_5m_pct},
+        "benchmarks": benchmarks,
+        "liveAlerts": live_alerts,
+        "strikePool": [
+            {
+                "code": r["code"],
+                "name": r["name"],
+                "sector": r["sector"],
+                "price": r["price"],
+                "chgPct": r["chgPct"],
+                "strikeZone": r["ic"].get("strikeZone"),
+                "targetBase": r["ic"].get("targetBase"),
+                "bearFloor": r["ic"].get("bearFloor"),
+                "upsideInclDivPct": r["ic"].get("upsideInclDivPct"),
+                "liveOddsRatio": r["ic"].get("liveOddsRatio"),
+            }
+            for r in strike_list
+        ],
+        "pool": pool_rows,
+        "alertHistory": merged_history,
+    }
+
+
+if __name__ == "__main__":
+    st = collect_cloud_state()
+    print(
+        f"[OK] Cloud state collected at {st['fetchedAt']}: pool={st['poolCount']}, "
+        f"liveAlerts={st['activeAnomalyCount']}, inStrike={st['inStrikeCount']}, history={len(st['alertHistory'])}"
+    )

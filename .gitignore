@@ -1,0 +1,13 @@
+# Zero-Plaintext Privacy Guard: NEVER commit plaintext stock pool, local scripts with bespoke tickers, or local passcode
+.local_passcode
+data/*.json
+!data/*.enc.json
+build_exposure_map.py
+scan_anomalies.py
+archive_history.py
+sync_pool_to_github.py
+public_site/
+dist/
+__pycache__/
+*.pyc
+.DS_Store
