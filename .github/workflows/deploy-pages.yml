@@ -37,6 +37,7 @@ jobs:
 
       - name: Build AES-256-GCM encrypted static site
         env:
+          SKIP_GEMINI_LIVE: '1'
           STOCK_RADAR_PASSCODE: ${{ secrets.STOCK_RADAR_PASSCODE }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GITHUB_REPOSITORY: ${{ github.repository }}

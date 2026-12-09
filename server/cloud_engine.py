@@ -287,19 +287,30 @@ def compute_live_ic(st: dict[str, Any], px: float) -> dict[str, Any]:
 
 
 _CACHED_GEMINI_MODELS: list[str] = []
+_WORKING_GEMINI_MODEL: str = ""
 _LAST_GEMINI_DIAG: str = ""
 
 
 def discover_gemini_flash_models(api_key: str) -> list[str]:
-    global _CACHED_GEMINI_MODELS
+    global _CACHED_GEMINI_MODELS, _LAST_GEMINI_DIAG
     if _CACHED_GEMINI_MODELS:
         return _CACHED_GEMINI_MODELS
+
+    # Prioritize proven Free-Tier-generous models first before newer restricted 3.8+ variants
+    preferred = [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+        "gemini-2.0-flash",
+    ]
     candidates: list[str] = []
     try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models?key={urllib.parse.quote(api_key)}&pageSize=100"
         req = urllib.request.Request(url, headers={"User-Agent": UA})
         data = json.loads(urllib.request.urlopen(req, timeout=10).read().decode("utf-8", errors="ignore"))
-        raw_names: list[str] = []
+        avail_set: set[str] = set()
+        other_flash: list[str] = []
         for m in data.get("models", []):
             methods = m.get("supportedGenerationMethods") or []
             if "generateContent" not in methods:
@@ -310,24 +321,22 @@ def discover_gemini_flash_models(api_key: str) -> list[str]:
                 continue
             if any(skip in low for skip in ("tts", "image", "audio", "live", "vision", "embedding", "8b", "1.5")):
                 continue
-            raw_names.append(nm)
+            avail_set.add(nm)
+            if "preview" not in low and "exp" not in low:
+                other_flash.append(nm)
 
-        # Prefer official `gemini-flash-latest` alias + highest numbered stable flash models first
-        if "gemini-flash-latest" in raw_names:
-            candidates.append("gemini-flash-latest")
-        stable = sorted([n for n in raw_names if "preview" not in n and "exp" not in n and "lite" not in n], reverse=True)
-        previews = sorted([n for n in raw_names if n not in stable], reverse=True)
-        for x in stable + previews:
-            if x not in candidates:
-                candidates.append(x)
+        for p in preferred:
+            if p in avail_set and p not in candidates:
+                candidates.append(p)
+        for o in sorted(other_flash):
+            if o not in candidates:
+                candidates.append(o)
     except Exception as exc:
-        global _LAST_GEMINI_DIAG
         _LAST_GEMINI_DIAG = f"list_models_err:{type(exc).__name__}"
 
-    for fb in ("gemini-flash-latest", "gemini-2.5-flash", "gemini-3-flash-preview"):
-        if fb not in candidates:
-            candidates.append(fb)
-    _CACHED_GEMINI_MODELS = candidates[:4]
+    if not candidates:
+        candidates = preferred[:4]
+    _CACHED_GEMINI_MODELS = candidates[:8]
     return _CACHED_GEMINI_MODELS
 
 
@@ -339,8 +348,10 @@ def call_gemini_grounded_attribution(
     zh_leads: list[dict[str, Any]],
     anns: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Call active Gemini Flash model with native Google Search Grounding (`googleSearch`) for multi-hop root-cause synthesis."""
-    global _LAST_GEMINI_DIAG
+    """Call active Gemini Flash model with native Google Search Grounding (`googleSearch`), falling back cleanly across models."""
+    global _LAST_GEMINI_DIAG, _WORKING_GEMINI_MODEL
+    if os.environ.get("SKIP_GEMINI_LIVE") == "1":
+        return None
     api_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
     if not api_key:
         return None
@@ -372,62 +383,70 @@ def call_gemini_grounded_attribution(
 [IMPACT]对照我方深度研究底稿与击球价({item['ic'].get('strikeZone')})、实时赔率({item['ic'].get('liveOddsRatio')}:1)，定性是短期事件避险/情绪错杀可击球，还是伤及基本盘，给出明确操作建议[/IMPACT]
 [SOURCES]列出核实的2-4个具体信源媒体或机构名称，用 / 分隔[/SOURCES]"""
 
-    models = discover_gemini_flash_models(api_key)
-    for model_name in models:
-        payload_dict = {
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "tools": [{"googleSearch": {}}],
-            "generationConfig": {"temperature": 0.2},
-        }
-        body_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={urllib.parse.quote(api_key)}"
-        try:
-            req = urllib.request.Request(url, data=body_bytes, headers={"Content-Type": "application/json", "User-Agent": UA})
-            resp_raw = urllib.request.urlopen(req, timeout=38).read().decode("utf-8", errors="ignore")
-            resp = json.loads(resp_raw)
-            cand = (resp.get("candidates") or [{}])[0]
-            parts = (cand.get("content") or {}).get("parts") or []
-            full_txt = "\n".join(str(p.get("text", "")) for p in parts if p.get("text") and not p.get("thought")).strip()
-            if not full_txt:
-                _LAST_GEMINI_DIAG = f"empty_parts:{model_name}:{cand.get('finishReason','')}"
-                continue
-
-            m_cause = re.search(r"\[CAUSE\]([\s\S]*?)\[/CAUSE\]", full_txt)
-            m_imp = re.search(r"\[IMPACT\]([\s\S]*?)\[/IMPACT\]", full_txt)
-            m_src = re.search(r"\[SOURCES\]([\s\S]*?)\[/SOURCES\]", full_txt)
-            cause_txt = (m_cause.group(1).strip() if m_cause else full_txt[:380]).replace("\n", " ")
-            imp_txt = (m_imp.group(1).strip() if m_imp else "").replace("\n", " ")
-            src_txt = (m_src.group(1).strip() if m_src else "").replace("\n", " ")
-
-            g_meta = cand.get("groundingMetadata") or {}
-            g_chunks = g_meta.get("groundingChunks") or []
-            g_links: list[dict[str, str]] = []
-            for ch in g_chunks[:6]:
-                w = ch.get("web") or {}
-                if w.get("uri"):
-                    g_links.append({"title": w.get("title") or "Google Grounded Source", "link": w["uri"]})
-
-            _LAST_GEMINI_DIAG = f"ok:{model_name}"
-            return {
-                "model": model_name,
-                "cause": f"✨ [Gemini 联网多跳溯源] {cause_txt}",
-                "impact": imp_txt,
-                "source": src_txt or f"Gemini Google Search ({model_name})",
-                "groundedLinks": g_links,
-                "cachedAtTs": int(now_cn().timestamp()),
-                "cachedAtChgPct": item["chgPct"],
+    models = ([_WORKING_GEMINI_MODEL] if _WORKING_GEMINI_MODEL else []) + [
+        m for m in discover_gemini_flash_models(api_key) if m != _WORKING_GEMINI_MODEL
+    ]
+    # Pass 1: Full Google Search Grounding (`tools: [{"googleSearch": {}}]`); Pass 2: Pure LLM synthesis fallback if Search tool quota is 0
+    for use_search in (True, False):
+        for model_name in models:
+            payload_dict: dict[str, Any] = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.2},
             }
-        except urllib.error.HTTPError as he:
-            err_body = ""
+            if use_search:
+                payload_dict["tools"] = [{"googleSearch": {}}]
+            body_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={urllib.parse.quote(api_key)}"
             try:
-                err_body = he.read().decode("utf-8", errors="ignore")[:140]
-            except Exception:
-                pass
-            _LAST_GEMINI_DIAG = f"http_{he.code}:{model_name}:{err_body}"
-            continue
-        except Exception as exc:
-            _LAST_GEMINI_DIAG = f"err:{model_name}:{type(exc).__name__}"
-            continue
+                req = urllib.request.Request(url, data=body_bytes, headers={"Content-Type": "application/json", "User-Agent": UA})
+                resp_raw = urllib.request.urlopen(req, timeout=38).read().decode("utf-8", errors="ignore")
+                resp = json.loads(resp_raw)
+                cand = (resp.get("candidates") or [{}])[0]
+                parts = (cand.get("content") or {}).get("parts") or []
+                full_txt = "\n".join(str(p.get("text", "")) for p in parts if p.get("text") and not p.get("thought")).strip()
+                if not full_txt:
+                    _LAST_GEMINI_DIAG = f"empty_parts:{model_name}:{cand.get('finishReason','')}"
+                    continue
+
+                m_cause = re.search(r"\[CAUSE\]([\s\S]*?)\[/CAUSE\]", full_txt)
+                m_imp = re.search(r"\[IMPACT\]([\s\S]*?)\[/IMPACT\]", full_txt)
+                m_src = re.search(r"\[SOURCES\]([\s\S]*?)\[/SOURCES\]", full_txt)
+                cause_txt = (m_cause.group(1).strip() if m_cause else full_txt[:380]).replace("\n", " ")
+                imp_txt = (m_imp.group(1).strip() if m_imp else "").replace("\n", " ")
+                src_txt = (m_src.group(1).strip() if m_src else "").replace("\n", " ")
+
+                g_meta = cand.get("groundingMetadata") or {}
+                g_chunks = g_meta.get("groundingChunks") or []
+                g_links: list[dict[str, str]] = []
+                for ch in g_chunks[:6]:
+                    w = ch.get("web") or {}
+                    if w.get("uri"):
+                        g_links.append({"title": w.get("title") or "Google Grounded Source", "link": w["uri"]})
+
+                if use_search:
+                    _WORKING_GEMINI_MODEL = model_name
+                tag_prefix = "✨ [Gemini 联网多跳溯源]" if use_search else "✨ [Gemini 智能归因合成]"
+                _LAST_GEMINI_DIAG = f"ok:{model_name}:search={use_search}"
+                return {
+                    "model": model_name,
+                    "cause": f"{tag_prefix} {cause_txt}",
+                    "impact": imp_txt,
+                    "source": src_txt or f"Gemini ({model_name})",
+                    "groundedLinks": g_links,
+                    "cachedAtTs": int(now_cn().timestamp()),
+                    "cachedAtChgPct": item["chgPct"],
+                }
+            except urllib.error.HTTPError as he:
+                err_body = ""
+                try:
+                    err_body = he.read().decode("utf-8", errors="ignore")[:240]
+                except Exception:
+                    pass
+                _LAST_GEMINI_DIAG = f"http_{he.code}:{model_name}:s={use_search}:{err_body}"
+                continue
+            except Exception as exc:
+                _LAST_GEMINI_DIAG = f"err:{model_name}:{type(exc).__name__}"
+                continue
     return None
 
 
@@ -780,18 +799,27 @@ def collect_cloud_state(
         targets = triggered_candidates[:8]
         # Serialize when GEMINI_API_KEY is active so Free Tier RPM limits are respected cleanly
         has_gem_key = bool((os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip())
-        if has_gem_key:
-            for idx_t, item in enumerate(targets):
+        if has_gem_key and os.environ.get("SKIP_GEMINI_LIVE") != "1":
+            new_gem_calls = 0
+            for item in targets:
                 slot_d = str(item.get("quoteTime", ""))[:8]
                 d_fmt = f"{slot_d[:4]}-{slot_d[4:6]}-{slot_d[6:8]}" if (len(slot_d) == 8 and slot_d.isdigit()) else today_prefix
                 cand_aid = f"{d_fmt}_{item['code']}_{'DN' if item['chgPct'] < 0 else 'UP'}"
+                prev_a = prev_alert_by_key.get(cand_aid)
+                is_cached = bool(prev_a and prev_a.get("aiPowered"))
+                if not is_cached and new_gem_calls >= 3:
+                    # Defer extra newly triggered stocks to next 5-min tick to protect Free Tier 5 RPM limit
+                    os.environ["SKIP_GEMINI_LIVE"] = "1"
                 try:
-                    res_a = attribute_single_anomaly(item, stocks_cfg[item["code"]], prev_alert_by_key.get(cand_aid))
+                    if not is_cached and new_gem_calls > 0:
+                        _time.sleep(3.2)
+                    res_a = attribute_single_anomaly(item, stocks_cfg[item["code"]], prev_a)
                     live_alerts.append(res_a)
-                    if idx_t + 1 < len(targets) and res_a.get("aiPowered"):
-                        _time.sleep(1.2)
+                    if not is_cached and res_a.get("aiPowered"):
+                        new_gem_calls += 1
                 except Exception:
                     continue
+            os.environ.pop("SKIP_GEMINI_LIVE", None)
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
                 futs = []
