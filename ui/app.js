@@ -879,7 +879,7 @@
             </button>
           </div>
           <div class="sr-search-row">
-            <input id="srSearch" class="sr-input" type="search" value="${esc(state.search)}" placeholder="🔍 搜股票、代码或政策词 (如 德业 / DiversifyEU)..." />
+            <input id="srSearch" class="sr-input" type="search" value="${esc(state.search)}" placeholder="🔍 搜股票简称、代码或政策关键词..." />
           </div>
         </nav>
 
