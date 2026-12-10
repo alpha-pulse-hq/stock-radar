@@ -108,6 +108,13 @@ def fetch_batch_quotes(symbols: list[str]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def extract_quote_date(qt_str: str) -> str:
+    m = re.match(r"^(\d{4})[-/]?(\d{2})[-/]?(\d{2})", str(qt_str or "").strip())
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    return ""
+
+
 def parse_pubdate_cn(pd_str: str) -> tuple[str, float]:
     if not pd_str:
         return "", 0.0
@@ -595,11 +602,7 @@ def attribute_single_anomaly(
         )
 
     ts_now = now_cn()
-    slot_day = str(item.get("quoteTime", ""))[:8]
-    if len(slot_day) == 8 and slot_day.isdigit():
-        day_fmt = f"{slot_day[:4]}-{slot_day[4:6]}-{slot_day[6:8]}"
-    else:
-        day_fmt = ts_now.strftime("%Y-%m-%d")
+    day_fmt = extract_quote_date(item.get("quoteTime", "")) or ts_now.strftime("%Y-%m-%d")
 
     alert_id = f"{day_fmt}_{st['code']}_{'DN' if chg < 0 else 'UP'}"
     final_cause = "；".join(cause_parts)
@@ -685,12 +688,24 @@ def collect_cloud_state(
     stocks_cfg: dict[str, dict[str, Any]] = exp["stocks"]
 
     prev_prices: dict[str, float] = {}
+    prev_quote_dates: dict[str, str] = {}
     prev_history: list[dict[str, Any]] = []
     if prev_state and isinstance(prev_state, dict):
-        for s in prev_state.get("pool", []):
-            if s.get("code") and _sf(s.get("price")) > 0:
-                prev_prices[s["code"]] = _sf(s["price"])
+        prev_age_sec = 999999.0
+        try:
+            pf_dt = dt.datetime.fromisoformat(str(prev_state.get("fetchedAt", "")))
+            prev_age_sec = abs((now_cn() - pf_dt).total_seconds())
+        except Exception:
+            pass
+        if prev_age_sec <= 1200:
+            for s in prev_state.get("pool", []):
+                if s.get("code") and _sf(s.get("price")) > 0:
+                    prev_prices[s["code"]] = _sf(s["price"])
+                    prev_quote_dates[s["code"]] = extract_quote_date(s.get("quoteTime", ""))
         prev_history = list(prev_state.get("alertHistory") or [])
+        for old_la in prev_state.get("liveAlerts") or []:
+            if isinstance(old_la, dict) and old_la.get("code"):
+                prev_history.append(old_la)
     if not prev_history:
         prev_history = load_seed_history_secure(pw)
 
@@ -714,6 +729,11 @@ def collect_cloud_state(
         for sym in bench_syms
     ]
 
+    all_quote_dates = [
+        d for d in (extract_quote_date(q.get("quoteTime", "")) for q in quotes.values()) if d
+    ]
+    active_market_date = max(all_quote_dates) if all_quote_dates else now_cn().strftime("%Y-%m-%d")
+
     pool_rows: list[dict[str, Any]] = []
     triggered_candidates: list[dict[str, Any]] = []
 
@@ -723,9 +743,16 @@ def collect_cloud_state(
             continue
         px = q["price"]
         prev_c = q["prevClose"]
-        chg = q["chgPct"]
+        q_date = extract_quote_date(q["quoteTime"])
+        is_stale_prev_day = bool(q_date and active_market_date and q_date < active_market_date)
+        chg = 0.0 if is_stale_prev_day else q["chgPct"]
         old_5m_px = prev_prices.get(code, 0.0)
-        delta_5m = round((px - old_5m_px) / old_5m_px * 100.0, 2) if old_5m_px > 0 else 0.0
+        same_q_day = (not q_date) or (not prev_quote_dates.get(code)) or (prev_quote_dates.get(code) == q_date)
+        delta_5m = (
+            round((px - old_5m_px) / old_5m_px * 100.0, 2)
+            if (old_5m_px > 0 and same_q_day and not is_stale_prev_day)
+            else 0.0
+        )
 
         peer_rows = []
         for ps in st.get("peerSymbols", []):
@@ -781,7 +808,7 @@ def collect_cloud_state(
             "killSwitch": st.get("killSwitch", ""),
         }
         pool_rows.append(row)
-        if triggers:
+        if triggers and not is_stale_prev_day:
             triggered_candidates.append(row)
 
     # Prioritize downside & fresh strike entries first
@@ -802,8 +829,7 @@ def collect_cloud_state(
         if has_gem_key and os.environ.get("SKIP_GEMINI_LIVE") != "1":
             new_gem_calls = 0
             for item in targets:
-                slot_d = str(item.get("quoteTime", ""))[:8]
-                d_fmt = f"{slot_d[:4]}-{slot_d[4:6]}-{slot_d[6:8]}" if (len(slot_d) == 8 and slot_d.isdigit()) else today_prefix
+                d_fmt = extract_quote_date(item.get("quoteTime", "")) or active_market_date
                 cand_aid = f"{d_fmt}_{item['code']}_{'DN' if item['chgPct'] < 0 else 'UP'}"
                 prev_a = prev_alert_by_key.get(cand_aid)
                 is_cached = bool(prev_a and prev_a.get("aiPowered"))
@@ -824,8 +850,7 @@ def collect_cloud_state(
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
                 futs = []
                 for item in targets:
-                    slot_d = str(item.get("quoteTime", ""))[:8]
-                    d_fmt = f"{slot_d[:4]}-{slot_d[4:6]}-{slot_d[6:8]}" if (len(slot_d) == 8 and slot_d.isdigit()) else today_prefix
+                    d_fmt = extract_quote_date(item.get("quoteTime", "")) or active_market_date
                     cand_aid = f"{d_fmt}_{item['code']}_{'DN' if item['chgPct'] < 0 else 'UP'}"
                     futs.append(ex.submit(attribute_single_anomaly, item, stocks_cfg[item["code"]], prev_alert_by_key.get(cand_aid)))
                 for f in futs:
@@ -855,6 +880,7 @@ def collect_cloud_state(
     has_gemini = bool((os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip())
     return {
         "fetchedAt": fetched_iso,
+        "activeMarketDate": active_market_date,
         "geminiEnabled": has_gemini,
         "geminiDiag": _LAST_GEMINI_DIAG,
         "poolCount": len(pool_rows),

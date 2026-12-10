@@ -60,6 +60,15 @@
 
   let tickTimer = null;
   let toastTimer = null;
+  let nextRefreshAt = 0;
+  let lastRefreshAt = 0;
+  const livePriceMemory = {}; // code -> { price, ts, tradeDate }
+  const localSessionAlerts = {}; // alertId -> alertObj (persists browser-detected intraday alerts across 1m refreshes)
+
+  function extractQuoteDate(qt) {
+    const m = String(qt || '').trim().match(/^(\d{4})[-/]?(\d{2})[-/]?(\d{2})/);
+    return m ? (m[1] + '-' + m[2] + '-' + m[3]) : '';
+  }
 
   function esc(s) {
     return String(s ?? '').replace(/[&<>"']/g, function (c) {
@@ -260,6 +269,7 @@
   function applyLiveQuotesToData(data, quotesMap) {
     if (!data || !quotesMap || !Object.keys(quotesMap).length) return false;
     let updatedCount = 0;
+    const quoteDates = [];
 
     (data.benchmarks || []).forEach(function (b) {
       const q = quotesMap[b.symbol];
@@ -267,30 +277,87 @@
         b.price = q.price;
         b.chgPct = q.chgPct;
         b.quoteTime = q.quoteTime;
+        const qd = extractQuoteDate(q.quoteTime);
+        if (qd) quoteDates.push(qd);
         updatedCount++;
       }
     });
 
-    const cloudAlertCodes = new Set((data.liveAlerts || []).map(function (a) { return a.code; }));
+    Object.keys(quotesMap).forEach(function (sym) {
+      const qd = extractQuoteDate(quotesMap[sym] && quotesMap[sym].quoteTime);
+      if (qd) quoteDates.push(qd);
+    });
+    quoteDates.sort();
+    const activeMarketDate = quoteDates.length
+      ? quoteDates[quoteDates.length - 1]
+      : (data.activeMarketDate || new Date().toISOString().slice(0, 10));
+    data.activeMarketDate = activeMarketDate;
+
+    // Archive and purge stale cross-day liveAlerts (e.g. yesterday's closing alerts left in an overnight snapshot)
+    const histMap = {};
+    (data.alertHistory || []).forEach(function (h) {
+      const hid = h.alertId || (String(h.timestamp || '').slice(0, 10) + '_' + h.code);
+      histMap[hid] = h;
+    });
+    const currentDayCloudAlerts = [];
+    (data.liveAlerts || []).forEach(function (a) {
+      const aDate = a.tradeDate || String(a.timestamp || '').slice(0, 10);
+      const aid = a.alertId || (aDate + '_' + a.code);
+      if (aDate && activeMarketDate && aDate < activeMarketDate) {
+        if (!histMap[aid]) histMap[aid] = Object.assign({}, a);
+      } else {
+        currentDayCloudAlerts.push(a);
+      }
+    });
+    // Prune localSessionAlerts from older trading days
+    Object.keys(localSessionAlerts).forEach(function (k) {
+      if ((localSessionAlerts[k].tradeDate || '') < activeMarketDate) {
+        delete localSessionAlerts[k];
+      }
+    });
+    data.liveAlerts = currentDayCloudAlerts;
+    data.alertHistory = Object.keys(histMap)
+      .map(function (k) { return histMap[k]; })
+      .sort(function (a, b) { return String(b.timestamp || '').localeCompare(String(a.timestamp || '')); })
+      .slice(0, 400);
+
+    const cloudAlertCodes = new Set(currentDayCloudAlerts.map(function (a) { return a.code; }));
+    const cloudSnapTs = Date.parse(data.fetchedAt || '') || 0;
+    const isCloudSnapRecent = cloudSnapTs > 0 && Math.abs(Date.now() - cloudSnapTs) <= 20 * 60 * 1000;
+    const nowMs = Date.now();
     const newlyTriggeredLocal = [];
 
     (data.pool || []).forEach(function (row) {
       const q = quotesMap[row.quoteSymbol];
       if (!q || q.price <= 0) return;
-      const oldPx = Number(row.price || 0);
+      const qDate = extractQuoteDate(q.quoteTime) || activeMarketDate;
+      const isStalePrevDayQuote = Boolean(qDate && activeMarketDate && qDate < activeMarketDate);
+      const mem = livePriceMemory[row.code];
+
       row.price = q.price;
       row.prevClose = q.prevClose || row.prevClose;
-      row.chgPct = q.chgPct;
+      row.chgPct = isStalePrevDayQuote ? 0 : q.chgPct;
       if (q.quoteTime) row.quoteTime = q.quoteTime;
-      if (oldPx > 0 && Math.abs(q.price - oldPx) > 0.0001) {
-        row.delta5mPct = Math.round(((q.price - oldPx) / oldPx) * 10000) / 100;
+
+      if (mem && mem.tradeDate === qDate && mem.price > 0 && (nowMs - mem.ts) <= 15 * 60 * 1000) {
+        if ((nowMs - mem.ts) >= 45 * 1000) {
+          row.delta5mPct = Math.round(((q.price - mem.price) / mem.price) * 10000) / 100;
+          livePriceMemory[row.code] = { price: q.price, ts: nowMs, tradeDate: qDate };
+        }
+      } else {
+        if (!isCloudSnapRecent || isStalePrevDayQuote) row.delta5mPct = 0;
+        livePriceMemory[row.code] = { price: q.price, ts: nowMs, tradeDate: qDate };
       }
       updatedCount++;
 
       // Recompute peer average
       if (Array.isArray(row.peersDetail) && row.peersDetail.length) {
         row.peersDetail.forEach(function (pd) {
-          if (quotesMap[pd.symbol]) pd.chgPct = quotesMap[pd.symbol].chgPct;
+          const pq = quotesMap[pd.symbol];
+          if (pq) {
+            const pqDate = extractQuoteDate(pq.quoteTime);
+            pd.chgPct = (pqDate && activeMarketDate && pqDate < activeMarketDate) ? 0 : pq.chgPct;
+          }
         });
         const pSum = row.peersDetail.reduce(function (acc, x) { return acc + Number(x.chgPct || 0); }, 0);
         row.peerAvgChgPct = Math.round((pSum / row.peersDetail.length) * 100) / 100;
@@ -313,19 +380,22 @@
         ic.liveOddsRatio = up > 0 ? Math.round((up / Math.max(8, dn)) * 100) / 100 : 0;
       }
 
+      if (isStalePrevDayQuote) return;
+
       // Check if browser real-time quote caught a brand-new anomaly before next 5m cloud attribution tick
       const absTh = state.absPct || 3.5;
       const isFreshStrike = sz > 0 && row.price <= sz && row.prevClose > sz;
       const isBigMove = Math.abs(row.chgPct) >= absTh;
       const isPeerDiv = Math.abs(row.relVsPeersPct || 0) >= 3.0 && Math.abs(row.chgPct) >= 2.2;
-      if (!cloudAlertCodes.has(row.code) && (isBigMove || isFreshStrike || isPeerDiv)) {
+      const isRapid5m = Math.abs(row.delta5mPct || 0) >= 2.0;
+      if (!cloudAlertCodes.has(row.code) && (isBigMove || isFreshStrike || isPeerDiv || isRapid5m)) {
         const ccy = row.code.endsWith('.HK') ? '港元' : '元';
-        const todayStr = new Date().toISOString().slice(0, 10);
         const verdict = (ic.inStrikeZone && row.chgPct < 0) ? 'strike' : 'watch';
-        newlyTriggeredLocal.push({
-          alertId: todayStr + '_' + row.code + '_' + (row.chgPct < 0 ? 'DN' : 'UP'),
+        const aid = activeMarketDate + '_' + row.code + '_' + (row.chgPct < 0 ? 'DN' : 'UP');
+        const locAlert = {
+          alertId: aid,
           timestamp: new Date().toISOString(),
-          tradeDate: todayStr,
+          tradeDate: activeMarketDate,
           code: row.code,
           name: row.name,
           sector: row.sector,
@@ -336,30 +406,46 @@
           relVsPeersPct: row.relVsPeersPct,
           triggers: [
             isBigMove ? (row.chgPct < 0 ? '盘中急跌 ' : '盘中急涨 ') + row.chgPct.toFixed(2) + '%' : '',
+            isRapid5m ? '5分钟急动 ' + (row.delta5mPct >= 0 ? '+' : '') + row.delta5mPct.toFixed(2) + '%' : '',
             isFreshStrike ? '实时新破击球线 ≤' + sz.toFixed(2) : '',
             isPeerDiv ? '背离同行 ' + row.relVsPeersPct.toFixed(2) + 'pct' : '',
           ].filter(Boolean),
           verdict: verdict,
           verdictLabel: verdict === 'strike' ? '实时新跌入黄金击球区' : '盘中实时异动触发',
           peerSummary: '同行均值 ' + (row.peerAvgChgPct >= 0 ? '+' : '') + row.peerAvgChgPct.toFixed(2) + '%（偏离 ' + (row.relVsPeersPct >= 0 ? '+' : '') + row.relVsPeersPct.toFixed(2) + 'pct）',
-          cause: '⚡ 浏览器 5 分钟实时行情直连率先捕获异动（云端 GitHub 巡检正自动并发检索外媒英文与交易所公告，下一周期自动补齐详细报道）。核心敏感敞口提示：' + (row.exposureNote || row.coreThesis || ''),
+          cause: '⚡ 浏览器实时行情直连率先捕获异动（云端 GitHub 巡检正自动并发检索外媒英文与交易所公告，下一周期自动补齐深度归因）。核心敏感敞口提示：' + (row.exposureNote || row.coreThesis || ''),
           impact: '现价 ' + row.price.toFixed(2) + ccy + '｜12M基准目标 ' + tb.toFixed(2) + ccy + '｜击球锚 ≤' + sz.toFixed(2) + ccy + '｜实时含息空间 ' + (ic.upsideInclDivPct >= 0 ? '+' : '') + ic.upsideInclDivPct.toFixed(1) + '%（赔率 ' + ic.liveOddsRatio.toFixed(2) + ':1）',
           source: '腾讯实时行情直连 + 深度研究库风险暴露底稿',
           icSummary: '基准目标 ' + tb.toFixed(2) + '｜击球 ≤' + sz.toFixed(2) + '｜熊底 ' + bf.toFixed(2) + '｜实时赔率 ' + ic.liveOddsRatio.toFixed(2) + ':1',
           enLeads: [],
           zhLeads: [],
           filings: [],
-        });
+        };
+        localSessionAlerts[aid] = locAlert;
       }
     });
 
-    // Update existing liveAlerts prices too
+    // Update prices on current-day cloud liveAlerts only
     (data.liveAlerts || []).forEach(function (a) {
       const match = (data.pool || []).find(function (r) { return r.code === a.code; });
       if (match) {
         const ccy = match.code.endsWith('.HK') ? '港元' : '元';
         a.price = match.price.toFixed(2) + ' ' + ccy;
         a.chgPct = match.chgPct;
+      }
+    });
+
+    // Merge any browser-detected current-day alerts not yet covered by cloud attribution
+    Object.keys(localSessionAlerts).forEach(function (aid) {
+      const la = localSessionAlerts[aid];
+      if (!cloudAlertCodes.has(la.code)) {
+        const match = (data.pool || []).find(function (r) { return r.code === la.code; });
+        if (match) {
+          const ccy = match.code.endsWith('.HK') ? '港元' : '元';
+          la.price = match.price.toFixed(2) + ' ' + ccy;
+          la.chgPct = match.chgPct;
+        }
+        newlyTriggeredLocal.push(la);
       }
     });
 
@@ -390,47 +476,58 @@
     return updatedCount > 0;
   }
 
+  async function fetchLatestEncryptedEnvelope() {
+    const ts = Date.now();
+    const repo = window.__GITHUB_REPO__ || '';
+    const urls = [];
+    if (repo && repo.indexOf('/') > 0) {
+      const parts = repo.split('/');
+      urls.push('https://raw.githubusercontent.com/' + repo + '/refs/heads/live-data/radar-payload.enc.json?t=' + ts);
+      urls.push('https://raw.githubusercontent.com/' + repo + '/live-data/radar-payload.enc.json?t=' + ts);
+      urls.push('https://' + parts[0] + '.github.io/' + parts[1] + '/radar-payload.enc.json?t=' + ts);
+    }
+    if (typeof location !== 'undefined' && location.protocol !== 'file:') {
+      urls.push('./radar-payload.enc.json?t=' + ts);
+    }
+
+    const settled = await Promise.allSettled(
+      urls.map(function (u) {
+        const ctrl = new AbortController();
+        const tid = setTimeout(function () { ctrl.abort(); }, 5500);
+        return fetch(u, { cache: 'no-store', signal: ctrl.signal })
+          .then(function (r) {
+            if (!r.ok) throw new Error(String(r.status));
+            return r.json();
+          })
+          .finally(function () { clearTimeout(tid); });
+      })
+    );
+
+    let newestEnv = null;
+    let newestTs = 0;
+    for (const s of settled) {
+      if (s.status === 'fulfilled' && s.value && s.value.ct) {
+        const ut = Date.parse(s.value.updatedAt || '') || 1;
+        if (ut > newestTs) {
+          newestTs = ut;
+          newestEnv = s.value;
+        }
+      }
+    }
+    if (!newestEnv && window.__INITIAL_ENCRYPTED_PAYLOAD__ && window.__INITIAL_ENCRYPTED_PAYLOAD__.ct) {
+      newestEnv = window.__INITIAL_ENCRYPTED_PAYLOAD__;
+    }
+    return newestEnv;
+  }
+
   async function refreshAll(isManual) {
     if (!state.unlocked || state.busy) return;
     state.busy = true;
     renderApp();
 
     try {
-      // 1. Fetch latest encrypted cloud attribution snapshot (live-data branch + local relative fallback)
-      const ts = Date.now();
-      const repo = window.__GITHUB_REPO__ || '';
-      const urls = [];
-      if (repo && repo.indexOf('/') > 0) {
-        urls.push('https://raw.githubusercontent.com/' + repo + '/refs/heads/live-data/radar-payload.enc.json?t=' + ts);
-        urls.push('https://raw.githubusercontent.com/' + repo + '/live-data/radar-payload.enc.json?t=' + ts);
-      }
-      urls.push('./radar-payload.enc.json?t=' + ts);
-
-      const settled = await Promise.allSettled(
-        urls.map(function (u) {
-          const ctrl = new AbortController();
-          const tid = setTimeout(function () { ctrl.abort(); }, 5500);
-          return fetch(u, { cache: 'no-store', signal: ctrl.signal })
-            .then(function (r) {
-              if (!r.ok) throw new Error(String(r.status));
-              return r.json();
-            })
-            .finally(function () { clearTimeout(tid); });
-        })
-      );
-
-      let newestEnv = null;
-      let newestTs = 0;
-      for (const s of settled) {
-        if (s.status === 'fulfilled' && s.value && s.value.ct) {
-          const ut = Date.parse(s.value.updatedAt || '') || 1;
-          if (ut > newestTs) {
-            newestTs = ut;
-            newestEnv = s.value;
-          }
-        }
-      }
-
+      // 1. Fetch latest encrypted cloud attribution snapshot (live-data branch + GitHub Pages fallback)
+      const newestEnv = await fetchLatestEncryptedEnvelope();
       if (newestEnv) {
         try {
           const dec = await decryptEnvelope(newestEnv, state.passcode);
@@ -456,13 +553,15 @@
         evaluateAndNotifyAlerts(state.data.liveAlerts || []);
       }
 
+      lastRefreshAt = Date.now();
       if (isManual) {
-        showToast('⚡ 已同步最新行情与云端自动溯源快照');
+        showToast('⚡ 已同步最新实时行情与云端自动溯源快照');
       }
     } catch (e) {
       if (isManual) showToast('刷新完成（使用当前最新缓存）');
     } finally {
       state.busy = false;
+      nextRefreshAt = state.pollSec > 0 ? Date.now() + state.pollSec * 1000 : 0;
       state.remainSec = state.pollSec;
       renderApp();
     }
@@ -471,21 +570,43 @@
   function startAutoTimer() {
     if (tickTimer) clearInterval(tickTimer);
     state.remainSec = state.pollSec;
-    if (state.pollSec <= 0) return;
+    if (state.pollSec <= 0) {
+      nextRefreshAt = 0;
+      return;
+    }
+    nextRefreshAt = Date.now() + state.pollSec * 1000;
     tickTimer = setInterval(function () {
       if (!state.unlocked || state.pollSec <= 0) return;
-      state.remainSec = Math.max(0, state.remainSec - 1);
+      const now = Date.now();
+      state.remainSec = Math.max(0, Math.ceil((nextRefreshAt - now) / 1000));
       const cdEl = document.getElementById('srCountdown');
       if (cdEl) {
         const m = String(Math.floor(state.remainSec / 60)).padStart(2, '0');
         const s = String(state.remainSec % 60).padStart(2, '0');
         cdEl.textContent = m + ':' + s;
       }
-      if (state.remainSec <= 0) {
-        state.remainSec = state.pollSec;
+      if (now >= nextRefreshAt && !state.busy) {
+        nextRefreshAt = now + state.pollSec * 1000;
         refreshAll(false);
       }
     }, 1000);
+  }
+
+  function handleTabForegroundResume() {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (!state.unlocked || state.busy || state.pollSec <= 0) return;
+    const now = Date.now();
+    const staleThresholdMs = Math.min(state.pollSec, 45) * 1000;
+    if ((nextRefreshAt > 0 && now >= nextRefreshAt) || (lastRefreshAt > 0 && now - lastRefreshAt >= staleThresholdMs)) {
+      refreshAll(false);
+    }
+  }
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleTabForegroundResume);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', handleTabForegroundResume);
   }
 
   function renderUnlockGate(errMsg) {
@@ -509,7 +630,9 @@
       if (!pw) return;
       btn.textContent = '正在本地解密...';
       try {
-        const env = window.__INITIAL_ENCRYPTED_PAYLOAD__;
+        const env = (window.__INITIAL_ENCRYPTED_PAYLOAD__ && window.__INITIAL_ENCRYPTED_PAYLOAD__.ct)
+          ? window.__INITIAL_ENCRYPTED_PAYLOAD__
+          : await fetchLatestEncryptedEnvelope();
         const dec = await decryptEnvelope(env, pw);
         state.passcode = pw;
         state.unlocked = true;
@@ -1033,17 +1156,22 @@
   async function boot() {
     let savedPw = '';
     try { savedPw = localStorage.getItem(PASS_STORE_KEY) || ''; } catch (e) {}
-    if (savedPw && window.__INITIAL_ENCRYPTED_PAYLOAD__) {
+    if (savedPw) {
       try {
-        const dec = await decryptEnvelope(window.__INITIAL_ENCRYPTED_PAYLOAD__, savedPw);
-        state.passcode = savedPw;
-        state.unlocked = true;
-        state.data = dec;
-        evaluateAndNotifyAlerts(dec.liveAlerts || []);
-        renderApp();
-        startAutoTimer();
-        refreshAll(false);
-        return;
+        const initEnv = (window.__INITIAL_ENCRYPTED_PAYLOAD__ && window.__INITIAL_ENCRYPTED_PAYLOAD__.ct)
+          ? window.__INITIAL_ENCRYPTED_PAYLOAD__
+          : await fetchLatestEncryptedEnvelope();
+        if (initEnv) {
+          const dec = await decryptEnvelope(initEnv, savedPw);
+          state.passcode = savedPw;
+          state.unlocked = true;
+          state.data = dec;
+          evaluateAndNotifyAlerts(dec.liveAlerts || []);
+          renderApp();
+          startAutoTimer();
+          refreshAll(false);
+          return;
+        }
       } catch (e) {
         try { localStorage.removeItem(PASS_STORE_KEY); } catch (err) {}
       }

@@ -39,6 +39,13 @@ def is_trading_window(d: dt.datetime) -> bool:
     return 830 <= hm <= 1625
 
 
+def is_preopen_warmup_window(d: dt.datetime) -> bool:
+    if d.weekday() >= 5:
+        return False
+    hm = d.hour * 100 + d.minute
+    return 720 <= hm < 830
+
+
 def restore_prev_state_from_live_branch(passcode: str) -> dict[str, Any] | None:
     try:
         subprocess.check_call(
@@ -123,6 +130,12 @@ def run_patrol(iterations: int, interval_sec: int, force: bool = False) -> None:
         f"interval={interval_sec}s, restored_prev={prev_state is not None}",
         flush=True,
     )
+
+    if not force and is_preopen_warmup_window(now_cn()):
+        target_open = now_cn().replace(hour=8, minute=30, second=5, microsecond=0)
+        wait_sec = max(0, int((target_open - now_cn()).total_seconds()))
+        print(f"[{now_cn().isoformat()}] Pre-open warm-up runner acquired early; waiting {wait_sec}s until 08:30 CST trading window...", flush=True)
+        time.sleep(wait_sec)
 
     for idx in range(iterations):
         cur_dt = now_cn()
