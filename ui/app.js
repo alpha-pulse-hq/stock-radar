@@ -4,12 +4,13 @@
   const PASS_STORE_KEY = 'sr_vault_pass_v1';
   const SEEN_ALERTS_KEY = 'sr_seen_alerts_v1';
   const PREFS_KEY = 'sr_user_prefs_v1';
+  const UI_BUILD_VERSION = '2026.12.10.v4';
 
   function loadPrefs() {
     try {
-      return Object.assign({ pollSec: 300, sound: true, absPct: 3.5 }, JSON.parse(localStorage.getItem(PREFS_KEY) || '{}'));
+      return Object.assign({ pollSec: 120, sound: true, absPct: 3.5 }, JSON.parse(localStorage.getItem(PREFS_KEY) || '{}'));
     } catch (e) {
-      return { pollSec: 300, sound: true, absPct: 3.5 };
+      return { pollSec: 120, sound: true, absPct: 3.5 };
     }
   }
 
@@ -47,8 +48,9 @@
     poolSort: 'chg_asc', // 'chg_asc' | 'chg_desc' | 'alpha_asc' | 'odds_desc' | 'strike_dist'
     histFilter: 'all', // 'all' | 'strike' | 'drop' | 'risk' | 'watch'
     expandedPoolCodes: {},
-    pollSec: Number(prefs.pollSec ?? 300),
-    remainSec: Number(prefs.pollSec ?? 300),
+    expandedLeadIds: {},
+    pollSec: Number(prefs.pollSec ?? 120),
+    remainSec: Number(prefs.pollSec ?? 120),
     sound: Boolean(prefs.sound),
     absPct: Number(prefs.absPct || 3.5),
     busy: false,
@@ -551,8 +553,12 @@
     const urls = [];
     if (repo && repo.indexOf('/') > 0) {
       const parts = repo.split('/');
+      // 1) jsDelivr global CDN (purged on every cloud patrol push -> <1s latency, domestic & proxy dual-reachable)
+      urls.push('https://cdn.jsdelivr.net/gh/' + repo + '@live-data/radar-payload.enc.json?t=' + ts);
+      // 2) GitHub raw live-data branch
       urls.push('https://raw.githubusercontent.com/' + repo + '/refs/heads/live-data/radar-payload.enc.json?t=' + ts);
       urls.push('https://raw.githubusercontent.com/' + repo + '/live-data/radar-payload.enc.json?t=' + ts);
+      // 3) GitHub Pages every-20-min synced static snapshot
       urls.push('https://' + parts[0] + '.github.io/' + parts[1] + '/radar-payload.enc.json?t=' + ts);
     }
     if (typeof location !== 'undefined' && location.protocol !== 'file:') {
@@ -586,13 +592,37 @@
     if (!newestEnv && window.__INITIAL_ENCRYPTED_PAYLOAD__ && window.__INITIAL_ENCRYPTED_PAYLOAD__.ct) {
       newestEnv = window.__INITIAL_ENCRYPTED_PAYLOAD__;
     }
+
+    // Automatic hot-reload when a newer frontend JS build is deployed on GitHub Pages (bypasses 10m max-age=600 cache)
+    if (
+      newestEnv &&
+      newestEnv.uiVersion &&
+      newestEnv.uiVersion !== UI_BUILD_VERSION &&
+      typeof location !== 'undefined' &&
+      (location.protocol === 'https:' || location.protocol === 'http:')
+    ) {
+      try {
+        const reloadFlagKey = 'sr_hot_reloaded_' + newestEnv.uiVersion;
+        if (sessionStorage.getItem(reloadFlagKey) !== '1') {
+          sessionStorage.setItem(reloadFlagKey, '1');
+          location.replace(location.pathname + '?v=' + encodeURIComponent(newestEnv.uiVersion) + '&t=' + ts);
+        }
+      } catch (e) {}
+    }
+
     return newestEnv;
+  }
+
+  function updateRefreshBtnOnly() {
+    const btn = document.getElementById('btnRefresh');
+    if (btn) btn.textContent = state.busy ? '⏳ 刷新中...' : '🔄 立即刷新';
   }
 
   async function refreshAll(isManual) {
     if (!state.unlocked || state.busy) return;
     state.busy = true;
-    renderApp();
+    // Non-destructive topbar button update (matching X-Polymarket Radar renderTopbarOnly)
+    updateRefreshBtnOnly();
 
     try {
       // 1. Fetch latest encrypted cloud attribution snapshot (live-data branch + GitHub Pages fallback)
@@ -774,7 +804,7 @@
           <span><strong>${esc(a.icSummary || '')}</strong></span>
         </div>
         ${hasDetails ? `
-          <details class="sr-leads-fold">
+          <details class="sr-leads-fold" data-fold-id="${esc(a.alertId || a.code)}" ${state.expandedLeadIds[a.alertId || a.code] ? 'open' : ''}>
             <summary>展开原始外媒英文标题、Google搜索信源与公告明细（${enLeads.length + gLinks.length} 条外网 / ${filings.length} 条公告）</summary>
             ${gLinks.map(function (g) {
               return `<div class="sr-lead-li">✨ [Gemini Grounded] <a href="${esc(g.link)}" target="_blank" rel="noopener">${esc(g.title)}</a></div>`;
@@ -1036,9 +1066,10 @@
             ${notifBtnHtml}
             <button type="button" class="sr-btn" id="btnSound">${state.sound ? '🔊 提示音:开' : '🔇 提示音:关'}</button>
             <select id="selPoll" class="sr-select" title="自动刷新行情与云端溯源频率">
+              <option value="30" ${state.pollSec === 30 ? 'selected' : ''}>每 30 秒刷新</option>
               <option value="60" ${state.pollSec === 60 ? 'selected' : ''}>每 1 分钟刷新</option>
+              <option value="120" ${state.pollSec === 120 ? 'selected' : ''}>每 2 分钟刷新</option>
               <option value="300" ${state.pollSec === 300 ? 'selected' : ''}>每 5 分钟刷新</option>
-              <option value="900" ${state.pollSec === 900 ? 'selected' : ''}>每 15 分钟刷新</option>
               <option value="0" ${state.pollSec === 0 ? 'selected' : ''}>仅手动刷新</option>
             </select>
             <button type="button" class="sr-btn sr-btn-primary" id="btnRefresh">${state.busy ? '⏳ 刷新中...' : '🔄 立即刷新'}</button>
@@ -1210,6 +1241,13 @@
         const c = tr.getAttribute('data-exp-code');
         state.expandedPoolCodes[c] = !state.expandedPoolCodes[c];
         renderApp();
+      };
+    });
+
+    root.querySelectorAll('[data-fold-id]').forEach(function (det) {
+      det.ontoggle = function () {
+        const fid = det.getAttribute('data-fold-id');
+        if (fid) state.expandedLeadIds[fid] = Boolean(det.open);
       };
     });
 

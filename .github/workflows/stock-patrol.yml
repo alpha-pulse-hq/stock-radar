@@ -2,10 +2,14 @@ name: 5-Minute Intraday Anomaly Attribution Patrol
 
 on:
   schedule:
-    # Pre-open off-peak warm-up (23:47 UTC Sun-Thu = 07:47 CST Mon-Fri, avoids 00:00 UTC cron congestion)
-    - cron: '47 23 * * 0-4'
-    # Staggered off-peak handover triggers across A-share & HK trading hours (08:17 - 15:43 CST Mon-Fri)
-    - cron: '17,43 0-7 * * 1-5'
+    # Proven 6-slots/hour staggered schedule (matching X-Polymarket Radar) + 5.5h continuous shift = zero dead air & automatic standby queue
+    - cron: '3 * * * 1-5'
+    - cron: '13 * * * 1-5'
+    - cron: '23 * * * 1-5'
+    - cron: '33 * * * 1-5'
+    - cron: '43 * * * 1-5'
+    - cron: '53 * * * 1-5'
+    - cron: '43,53 23 * * 0'
   push:
     branches: [main]
   workflow_dispatch:
@@ -25,7 +29,7 @@ concurrency:
 jobs:
   patrol:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 355
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,6 +47,7 @@ jobs:
       - name: Run 5-minute encrypted quote & root-cause attribution shift
         env:
           PUBLISH_LIVE_DATA_BRANCH: '1'
+          GITHUB_REPOSITORY: ${{ github.repository }}
           STOCK_RADAR_PASSCODE: ${{ secrets.STOCK_RADAR_PASSCODE }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |

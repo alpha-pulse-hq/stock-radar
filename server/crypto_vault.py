@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 LOCAL_PASS_FILE = PROJECT_ROOT / ".local_passcode"
 PBKDF2_ITERATIONS = 150_000
+UI_BUILD_VERSION = "2026.12.10.v4"
 
 
 def get_passcode(explicit: str | None = None) -> str:
@@ -54,6 +55,7 @@ def encrypt_json(payload: Any, passcode: str) -> dict[str, Any]:
         "iv": base64.b64encode(iv).decode("ascii"),
         "ct": base64.b64encode(ct_with_tag).decode("ascii"),
         "updatedAt": now_iso,
+        "uiVersion": UI_BUILD_VERSION,
     }
 
 

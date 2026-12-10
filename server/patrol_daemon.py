@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from typing import Any
 
 SERVER_DIR = pathlib.Path(__file__).resolve().parent
@@ -43,7 +44,20 @@ def is_preopen_warmup_window(d: dt.datetime) -> bool:
     if d.weekday() >= 5:
         return False
     hm = d.hour * 100 + d.minute
-    return 720 <= hm < 830
+    return 655 <= hm < 830
+
+
+def purge_jsdelivr_live_cache() -> bool:
+    repo = (os.environ.get("GITHUB_REPOSITORY") or "alpha-pulse-hq/stock-radar").strip()
+    if "/" not in repo:
+        return False
+    url = f"https://purge.jsdelivr.net/gh/{repo}@live-data/radar-payload.enc.json"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "stock-radar-patrol/1.0"})
+        urllib.request.urlopen(req, timeout=6).read()
+        return True
+    except Exception:
+        return False
 
 
 def restore_prev_state_from_live_branch(passcode: str) -> dict[str, Any] | None:
@@ -116,6 +130,7 @@ def publish_encrypted_live_branch(enc_json_str: str) -> bool:
             stderr=subprocess.DEVNULL,
             timeout=20,
         )
+        purge_jsdelivr_live_cache()
         return True
     except Exception as exc:
         print(f"[{now_cn().isoformat()}] live-data push skipped ({type(exc).__name__}): {exc}", flush=True)
@@ -138,28 +153,37 @@ def run_patrol(iterations: int, interval_sec: int, force: bool = False) -> None:
         time.sleep(wait_sec)
 
     for idx in range(iterations):
+        t0 = time.time()
         cur_dt = now_cn()
         if idx > 0 and not force and not is_trading_window(cur_dt):
             print(f"[{cur_dt.isoformat()}] Outside A/HK trading window (08:30–16:25 CST Mon-Fri); ending patrol shift cleanly.", flush=True)
             break
 
-        state = collect_cloud_state(passcode=pw, prev_state=prev_state)
-        prev_state = state
-        enc_obj = encrypt_json(state, pw)
-        enc_str = json.dumps(enc_obj, ensure_ascii=False)
-        pushed = publish_encrypted_live_branch(enc_str)
-        print(
-            f"[{cur_dt.strftime('%H:%M:%S')}] Tick {idx+1}/{iterations}: pool={state['poolCount']}, "
-            f"anomalies={state['activeAnomalyCount']}, inStrike={state['inStrikeCount']}, "
-            f"history={len(state['alertHistory'])}, pushed_live={pushed}",
-            flush=True,
-        )
+        try:
+            remote_latest = restore_prev_state_from_live_branch(pw)
+            if remote_latest is not None:
+                prev_state = remote_latest
+            state = collect_cloud_state(passcode=pw, prev_state=prev_state)
+            prev_state = state
+            enc_obj = encrypt_json(state, pw)
+            enc_str = json.dumps(enc_obj, ensure_ascii=False)
+            pushed = publish_encrypted_live_branch(enc_str)
+            print(
+                f"[{now_cn().strftime('%H:%M:%S')}] Tick {idx+1}/{iterations}: pool={state['poolCount']}, "
+                f"anomalies={state['activeAnomalyCount']}, inStrike={state['inStrikeCount']}, "
+                f"history={len(state['alertHistory'])}, pushed_live={pushed}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[{now_cn().isoformat()}] Tick {idx+1}/{iterations} transient error ({type(exc).__name__}): {exc}", flush=True)
 
         if idx + 1 < iterations:
             if not force and not is_trading_window(now_cn()):
                 print(f"[{now_cn().isoformat()}] Trading session closed; ending shift cleanly.", flush=True)
                 break
-            time.sleep(max(15, interval_sec))
+            elapsed = time.time() - t0
+            sleep_s = max(15.0, float(interval_sec) - elapsed)
+            time.sleep(sleep_s)
 
 
 def main() -> None:

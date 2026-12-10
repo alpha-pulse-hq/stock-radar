@@ -954,7 +954,7 @@ def collect_cloud_state(
     live_alerts: list[dict[str, Any]] = []
     if triggered_candidates:
         import time as _time
-        targets = triggered_candidates[:16]
+        targets = triggered_candidates
         # Serialize when GEMINI_API_KEY is active so Free Tier RPM limits are respected cleanly
         has_gem_key = bool((os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip())
         if has_gem_key and os.environ.get("SKIP_GEMINI_LIVE") != "1":
