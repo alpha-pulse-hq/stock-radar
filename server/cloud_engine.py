@@ -369,7 +369,7 @@ def call_gemini_grounded_attribution(
     ann_ctx = "\n".join(f"- [{x['date']}] {x['title']}" for x in anns[:3]) or "近10日无异常公告"
 
     prompt = f"""当前北京时间：{today_str}。你是一名顶级跨境买方投研总监。
-监控池核心股票【{st['name']} ({st['code']})】盘中触发异动：现价 {item['price']}，今日涨跌幅 {item['chgPct']:+.2f}%（5分钟变动 {item.get('delta5mPct',0):+.2f}%）。
+监控池核心股票【{st['name']} ({st['code']})】盘中触发异动（触发信号：{', '.join(item.get('triggers', []))}）：当前现价 {item['price']}（现涨跌幅 {item['chgPct']:+.2f}%），今日盘中最高 {item.get('high', item['price'])}（{item.get('highChgPct', item['chgPct']):+.2f}%）、盘中最低 {item.get('low', item['price'])}（{item.get('lowChgPct', item['chgPct']):+.2f}%），5分钟变动 {item.get('delta5mPct',0):+.2f}%。
 盘面同行对比：{peer_summary}。
 该股已知核心业务与海外政策/产业链敏感点：{st.get('exposureNote','')}
 我方深度研究核心逻辑：{st.get('coreThesis','')[:220]}
@@ -563,48 +563,66 @@ def attribute_single_anomaly(
     bf = _sf(ic.get("bearFloor"))
     odds = _sf(ic.get("liveOddsRatio"))
     up_pct = _sf(ic.get("upsideInclDivPct"))
+    lo_px = _sf(item.get("low")) or px
+    hi_px = _sf(item.get("high")) or px
+    lo_chg = _sf(item.get("lowChgPct"), chg)
+    hi_chg = _sf(item.get("highChgPct"), chg)
+    trig_joined = " ".join(item.get("triggers") or [])
+    touched_strike_intraday = bool(sz > 0 and lo_px > 0 and lo_px <= sz and item["prevClose"] > sz)
 
-    if risk_ann or (bf > 0 and px < bf * 0.97 and chg <= -3.5):
+    if risk_ann or (bf > 0 and lo_px < bf * 0.97 and lo_chg <= -3.5):
         verdict = "risk"
         verdict_label = "风险预警 · 核查止损红线"
         impact = (
-            f"现价 {px:.2f}{ccy_u} 伴随负面事件或跌穿悲观底线（{bf:.2f}{ccy_u}），请立即对照清仓红线核查：{st.get('killSwitch','')[:95]}"
+            f"现价 {px:.2f}{ccy_u}（日内最低 {lo_px:.2f}{ccy_u}）伴随负面事件或跌穿悲观底线（{bf:.2f}{ccy_u}），请立即对照清仓红线核查：{st.get('killSwitch','')[:95]}"
         )
-    elif ic.get("inStrikeZone") and chg < 0:
+    elif ic.get("inStrikeZone") and (chg < 0 or touched_strike_intraday):
         verdict = "strike"
         is_fresh = item["prevClose"] > sz
         verdict_label = "情绪错杀 · 新跌入黄金击球区" if is_fresh else "黄金击球区内再下探 · 高赔率窗口"
         impact = (
             f"基本面暴露辨析：{st.get('exposureNote','')[:88]}｜"
-            f"现价 {px:.2f}{ccy_u} ≤ 黄金击球锚 {sz:.2f}{ccy_u}（12M基准目标 {tb:.2f}{ccy_u}），"
+            f"现价 {px:.2f}{ccy_u} ≤ 黄金击球锚 {sz:.2f}{ccy_u}（日内最低 {lo_px:.2f}{ccy_u}，12M基准目标 {tb:.2f}{ccy_u}），"
             f"实时含息空间 {up_pct:+.1f}%，不对称赔率升至 {odds:.2f} : 1。"
         )
-    elif chg >= 3.5 and tb > 0 and px >= tb * 0.98:
-        verdict = "watch"
-        verdict_label = "大涨兑现目标锚 · 切忌追高"
+    elif touched_strike_intraday and px > sz:
+        verdict = "strike"
+        verdict_label = "盘中触达击球区 · 探底回升"
         impact = (
-            f"大涨后现价 {px:.2f}{ccy_u} 已触达/越过深度库 12M 基准目标价 {tb:.2f}{ccy_u}（实时含息空间 {up_pct:+.1f}%，赔率 {odds:.2f}:1），"
+            f"今日盘中最低下探 {lo_px:.2f}{ccy_u} 已刺破黄金击球锚 ≤{sz:.2f}{ccy_u}（现回升至 {px:.2f}{ccy_u}，12M基准目标 {tb:.2f}{ccy_u}），"
+            f"当前含息空间 {up_pct:+.1f}%（赔率 {odds:.2f}:1）；若盘中二次回踩 ≤{sz:.2f}{ccy_u} 可按计划分批击球。"
+        )
+    elif (chg >= 3.5 or hi_chg >= 3.5) and tb > 0 and hi_px >= tb * 0.98:
+        verdict = "watch"
+        verdict_label = "冲高触达目标锚 · 切忌追高"
+        impact = (
+            f"盘中最高 {hi_px:.2f}{ccy_u}（现价 {px:.2f}{ccy_u}）已触达/逼近深度库 12M 基准目标价 {tb:.2f}{ccy_u}（实时含息空间 {up_pct:+.1f}%，赔率 {odds:.2f}:1），"
             f"风险收益比不支持追涨，持仓可逢高分批兑现波段。"
         )
-    elif chg < 0:
+    elif chg < 0 or any(k in trig_joined for k in ("大跌", "急跌", "下探", "熊底")):
         verdict = "watch"
         gap_txt = f"距黄金击球锚 ≤{sz:.2f}{ccy_u} 尚差 {((px-sz)/px*100):.1f}%" if sz > 0 and px > sz else ""
         verdict_label = "下跌溯源 · 持仓观察静待击球"
         impact = (
             f"基本面暴露辨析：{st.get('exposureNote','')[:85]}｜"
-            f"现价 {px:.2f}{ccy_u}（{gap_txt}，实时赔率 {odds:.2f}:1），未触及止损红线，耐心等待击球价再加仓。"
+            f"现价 {px:.2f}{ccy_u}（日内最低 {lo_px:.2f}{ccy_u}，{gap_txt}，实时赔率 {odds:.2f}:1），未触及止损红线，耐心等待击球价再加仓。"
         )
     else:
         verdict = "watch"
-        verdict_label = "景气异动上行 · 持仓享受修复"
+        verdict_label = "盘中冲高异动 · 持仓享受修复" if hi_chg >= 3.5 and chg < 3.5 else "景气异动上行 · 持仓享受修复"
         impact = (
-            f"现价 {px:.2f}{ccy_u} 距 12M 基准目标价 {tb:.2f}{ccy_u} 仍有 {up_pct:+.1f}% 含息空间（赔率 {odds:.2f}:1），核心逻辑兑现中。"
+            f"盘中最高摸至 {hi_px:.2f}{ccy_u}（{hi_chg:+.2f}%），现价 {px:.2f}{ccy_u} 距 12M 基准目标价 {tb:.2f}{ccy_u} 仍有 {up_pct:+.1f}% 含息空间（赔率 {odds:.2f}:1），核心逻辑兑现中。"
         )
 
     ts_now = now_cn()
     day_fmt = extract_quote_date(item.get("quoteTime", "")) or ts_now.strftime("%Y-%m-%d")
 
-    alert_id = f"{day_fmt}_{st['code']}_{'DN' if chg < 0 else 'UP'}"
+    is_down_event = bool(
+        touched_strike_intraday
+        or any(k in trig_joined for k in ("击球", "大跌", "急跌", "下探", "熊底"))
+        or (chg < 0 and "冲高" not in trig_joined and "大涨" not in trig_joined)
+    )
+    alert_id = f"{day_fmt}_{st['code']}_{'DN' if is_down_event else 'UP'}"
     final_cause = "；".join(cause_parts)
     final_impact = impact
     final_source = " / ".join(dict.fromkeys(sources_used)) or "实时盘面共振与交易所公告核查"
@@ -743,9 +761,21 @@ def collect_cloud_state(
             continue
         px = q["price"]
         prev_c = q["prevClose"]
+        hi_px = q["high"] if q["high"] > 0 else px
+        lo_px = q["low"] if q["low"] > 0 else px
         q_date = extract_quote_date(q["quoteTime"])
         is_stale_prev_day = bool(q_date and active_market_date and q_date < active_market_date)
         chg = 0.0 if is_stale_prev_day else q["chgPct"]
+        hi_chg = (
+            round((hi_px - prev_c) / prev_c * 100.0, 2)
+            if (prev_c > 0 and hi_px > 0 and not is_stale_prev_day)
+            else chg
+        )
+        lo_chg = (
+            round((lo_px - prev_c) / prev_c * 100.0, 2)
+            if (prev_c > 0 and lo_px > 0 and not is_stale_prev_day)
+            else chg
+        )
         old_5m_px = prev_prices.get(code, 0.0)
         same_q_day = (not q_date) or (not prev_quote_dates.get(code)) or (prev_quote_dates.get(code) == q_date)
         delta_5m = (
@@ -758,7 +788,9 @@ def collect_cloud_state(
         for ps in st.get("peerSymbols", []):
             pq = quotes.get(ps)
             if pq and pq["price"] > 0:
-                peer_rows.append({"symbol": ps, "name": pq["name"], "chgPct": pq["chgPct"]})
+                pq_d = extract_quote_date(pq.get("quoteTime", ""))
+                p_c = 0.0 if (pq_d and active_market_date and pq_d < active_market_date) else pq["chgPct"]
+                peer_rows.append({"symbol": ps, "name": pq["name"], "chgPct": p_c})
         peer_avg = round(sum(p["chgPct"] for p in peer_rows) / len(peer_rows), 2) if peer_rows else 0.0
         rel_alpha = round(chg - peer_avg, 2) if peer_rows else chg
 
@@ -769,8 +801,13 @@ def collect_cloud_state(
         triggers: list[str] = []
         if chg <= -abs_pct:
             triggers.append(f"大跌 {chg:+.2f}%")
-        elif chg >= abs_pct:
+        elif lo_px > 0 and lo_chg <= -abs_pct:
+            triggers.append(f"盘中急跌探底 {lo_chg:+.2f}% (最低{lo_px:.2f}，现{chg:+.2f}%)")
+
+        if chg >= abs_pct:
             triggers.append(f"大涨 {chg:+.2f}%")
+        elif hi_px > 0 and hi_chg >= abs_pct:
+            triggers.append(f"盘中冲高触线 {hi_chg:+.2f}% (最高{hi_px:.2f}，现{chg:+.2f}%)")
 
         if abs(delta_5m) >= rapid_5m_pct:
             triggers.append(f"5分钟急动 {delta_5m:+.2f}%")
@@ -780,10 +817,14 @@ def collect_cloud_state(
 
         if sz > 0 and px <= sz and prev_c > sz:
             triggers.append(f"新破击球线 ≤{sz:.2f}")
+        elif sz > 0 and lo_px > 0 and lo_px <= sz and prev_c > sz:
+            triggers.append(f"盘中刺破击球线 (最低{lo_px:.2f}≤{sz:.2f}，现{px:.2f})")
         elif sz > 0 and px <= sz and chg <= -2.0:
             triggers.append(f"击球区内下探 {chg:+.2f}%")
+        elif sz > 0 and lo_px > 0 and lo_px <= sz and lo_chg <= -2.0:
+            triggers.append(f"击球区内盘中下探 {lo_chg:+.2f}% (最低{lo_px:.2f})")
 
-        if bf > 0 and px <= bf * 1.02 and chg <= -1.5:
+        if bf > 0 and ((px <= bf * 1.02 and chg <= -1.5) or (lo_px > 0 and lo_px <= bf * 1.02 and lo_chg <= -1.5)):
             triggers.append(f"逼近熊底 {bf:.2f}")
 
         row = {
@@ -794,7 +835,11 @@ def collect_cloud_state(
             "groupTag": st.get("groupTag", ""),
             "price": px,
             "prevClose": prev_c,
+            "high": hi_px,
+            "low": lo_px,
             "chgPct": chg,
+            "highChgPct": hi_chg,
+            "lowChgPct": lo_chg,
             "delta5mPct": delta_5m,
             "quoteTime": q["quoteTime"],
             "peerAvgChgPct": peer_avg,
@@ -811,8 +856,25 @@ def collect_cloud_state(
         if triggers and not is_stale_prev_day:
             triggered_candidates.append(row)
 
-    # Prioritize downside & fresh strike entries first
-    triggered_candidates.sort(key=lambda x: (0 if x["chgPct"] < 0 else 1, x["chgPct"] if x["chgPct"] < 0 else -x["chgPct"]))
+    # Prioritize strike-zone & downside triggers first, then upside breakouts
+    def _cand_sort_key(x: dict[str, Any]) -> tuple[int, float]:
+        tj = " ".join(x.get("triggers") or [])
+        is_strike_or_dn = any(w in tj for w in ("击球", "大跌", "急跌", "下探", "熊底")) or x["chgPct"] < 0
+        return (0 if is_strike_or_dn else 1, x.get("lowChgPct", x["chgPct"]) if is_strike_or_dn else -x.get("highChgPct", x["chgPct"]))
+
+    triggered_candidates.sort(key=_cand_sort_key)
+
+    def _make_cand_aid(item: dict[str, Any], d_fmt: str) -> str:
+        tj = " ".join(item.get("triggers") or [])
+        sz_v = _sf((item.get("ic") or {}).get("strikeZone"))
+        lo_v = _sf(item.get("low")) or _sf(item.get("price"))
+        touched_sz = bool(sz_v > 0 and lo_v > 0 and lo_v <= sz_v and _sf(item.get("prevClose")) > sz_v)
+        is_dn = bool(
+            touched_sz
+            or any(k in tj for k in ("击球", "大跌", "急跌", "下探", "熊底"))
+            or (item["chgPct"] < 0 and "冲高" not in tj and "大涨" not in tj)
+        )
+        return f"{d_fmt}_{item['code']}_{'DN' if is_dn else 'UP'}"
 
     prev_alert_by_key: dict[str, dict[str, Any]] = {}
     for h in prev_history:
@@ -830,7 +892,7 @@ def collect_cloud_state(
             new_gem_calls = 0
             for item in targets:
                 d_fmt = extract_quote_date(item.get("quoteTime", "")) or active_market_date
-                cand_aid = f"{d_fmt}_{item['code']}_{'DN' if item['chgPct'] < 0 else 'UP'}"
+                cand_aid = _make_cand_aid(item, d_fmt)
                 prev_a = prev_alert_by_key.get(cand_aid)
                 is_cached = bool(prev_a and prev_a.get("aiPowered"))
                 if not is_cached and new_gem_calls >= 3:
@@ -851,13 +913,32 @@ def collect_cloud_state(
                 futs = []
                 for item in targets:
                     d_fmt = extract_quote_date(item.get("quoteTime", "")) or active_market_date
-                    cand_aid = f"{d_fmt}_{item['code']}_{'DN' if item['chgPct'] < 0 else 'UP'}"
+                    cand_aid = _make_cand_aid(item, d_fmt)
                     futs.append(ex.submit(attribute_single_anomaly, item, stocks_cfg[item["code"]], prev_alert_by_key.get(cand_aid)))
                 for f in futs:
                     try:
                         live_alerts.append(f.result())
                     except Exception:
                         continue
+
+    # Retain same-trading-day alerts (e.g. earlier 5-min rapid move or transient peer divergence) on today's intraday board
+    live_codes_now = {la["code"] for la in live_alerts}
+    pool_by_code = {r["code"]: r for r in pool_rows}
+    for h in prev_history:
+        if h.get("tradeDate") == active_market_date and h.get("code") in pool_by_code and h["code"] not in live_codes_now:
+            r_now = pool_by_code[h["code"]]
+            ccy_u = "港元" if h["code"].endswith(".HK") else "元"
+            kept = dict(h)
+            kept["price"] = f"{r_now['price']:.2f} {ccy_u}"
+            kept["priceNum"] = r_now["price"]
+            kept["chgPct"] = r_now["chgPct"]
+            ic_now = r_now["ic"]
+            kept["icSummary"] = (
+                f"基准目标 {_sf(ic_now.get('targetBase')):.2f}｜击球 ≤{_sf(ic_now.get('strikeZone')):.2f}｜"
+                f"熊底 {_sf(ic_now.get('bearFloor')):.2f}｜实时赔率 {_sf(ic_now.get('liveOddsRatio')):.2f}:1"
+            )
+            live_alerts.append(kept)
+            live_codes_now.add(h["code"])
 
     # Merge live_alerts into persistent multi-day alertHistory (dedup by alertId or sessionSlot+code)
     hist_by_key: dict[str, dict[str, Any]] = {}

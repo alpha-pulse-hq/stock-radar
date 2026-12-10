@@ -244,10 +244,14 @@
                 const px = parseFloat(p[3]) || 0;
                 const prev = parseFloat(p[4]) || 0;
                 const chg = parseFloat(p[32]) || 0;
+                const hi = parseFloat(p[33]) || 0;
+                const lo = parseFloat(p[34]) || 0;
                 if (px > 0 || prev > 0) {
                   out[sym] = {
                     price: px > 0 ? px : prev,
                     prevClose: prev,
+                    high: hi > 0 ? hi : (px > 0 ? px : prev),
+                    low: lo > 0 ? lo : (px > 0 ? px : prev),
                     chgPct: px > 0 ? chg : 0,
                     quoteTime: (p[30] || '').trim(),
                   };
@@ -336,7 +340,15 @@
 
       row.price = q.price;
       row.prevClose = q.prevClose || row.prevClose;
+      row.high = q.high || row.high || q.price;
+      row.low = q.low || row.low || q.price;
       row.chgPct = isStalePrevDayQuote ? 0 : q.chgPct;
+      row.highChgPct = (!isStalePrevDayQuote && row.prevClose > 0 && row.high > 0)
+        ? Math.round(((row.high - row.prevClose) / row.prevClose) * 10000) / 100
+        : row.chgPct;
+      row.lowChgPct = (!isStalePrevDayQuote && row.prevClose > 0 && row.low > 0)
+        ? Math.round(((row.low - row.prevClose) / row.prevClose) * 10000) / 100
+        : row.chgPct;
       if (q.quoteTime) row.quoteTime = q.quoteTime;
 
       if (mem && mem.tradeDate === qDate && mem.price > 0 && (nowMs - mem.ts) <= 15 * 60 * 1000) {
@@ -382,16 +394,25 @@
 
       if (isStalePrevDayQuote) return;
 
-      // Check if browser real-time quote caught a brand-new anomaly before next 5m cloud attribution tick
+      // Check if browser real-time quote caught a brand-new anomaly (including intraday high/low spikes & dips) before next 5m cloud attribution tick
       const absTh = state.absPct || 3.5;
-      const isFreshStrike = sz > 0 && row.price <= sz && row.prevClose > sz;
-      const isBigMove = Math.abs(row.chgPct) >= absTh;
+      const isFreshStrikeNow = sz > 0 && row.price <= sz && row.prevClose > sz;
+      const isFreshStrikeLow = !isFreshStrikeNow && sz > 0 && row.low > 0 && row.low <= sz && row.prevClose > sz;
+      const isFreshStrike = isFreshStrikeNow || isFreshStrikeLow;
+      const isBigMoveNow = Math.abs(row.chgPct) >= absTh;
+      const isBigMoveHigh = !isBigMoveNow && row.highChgPct >= absTh;
+      const isBigMoveLow = !isBigMoveNow && row.lowChgPct <= -absTh;
+      const isBigMove = isBigMoveNow || isBigMoveHigh || isBigMoveLow;
       const isPeerDiv = Math.abs(row.relVsPeersPct || 0) >= 3.0 && Math.abs(row.chgPct) >= 2.2;
       const isRapid5m = Math.abs(row.delta5mPct || 0) >= 2.0;
       if (!cloudAlertCodes.has(row.code) && (isBigMove || isFreshStrike || isPeerDiv || isRapid5m)) {
         const ccy = row.code.endsWith('.HK') ? '港元' : '元';
-        const verdict = (ic.inStrikeZone && row.chgPct < 0) ? 'strike' : 'watch';
-        const aid = activeMarketDate + '_' + row.code + '_' + (row.chgPct < 0 ? 'DN' : 'UP');
+        const verdict = (isFreshStrike || (ic.inStrikeZone && (row.chgPct < 0 || row.lowChgPct <= -2.0))) ? 'strike' : 'watch';
+        const isDnEvt = isFreshStrike || isBigMoveLow || (row.chgPct < 0 && !isBigMoveHigh);
+        const aid = activeMarketDate + '_' + row.code + '_' + (isDnEvt ? 'DN' : 'UP');
+        const vLabel = isFreshStrikeNow
+          ? '实时新跌入黄金击球区'
+          : (isFreshStrikeLow ? '盘中触达击球区 · 探底回升' : '盘中实时异动触发');
         const locAlert = {
           alertId: aid,
           timestamp: new Date().toISOString(),
@@ -405,13 +426,16 @@
           peerAvgChgPct: row.peerAvgChgPct,
           relVsPeersPct: row.relVsPeersPct,
           triggers: [
-            isBigMove ? (row.chgPct < 0 ? '盘中急跌 ' : '盘中急涨 ') + row.chgPct.toFixed(2) + '%' : '',
+            isBigMoveNow ? (row.chgPct < 0 ? '盘中急跌 ' : '盘中急涨 ') + row.chgPct.toFixed(2) + '%' : '',
+            isBigMoveHigh ? '盘中冲高触线 +' + row.highChgPct.toFixed(2) + '% (最高' + row.high.toFixed(2) + ')' : '',
+            isBigMoveLow ? '盘中急跌探底 ' + row.lowChgPct.toFixed(2) + '% (最低' + row.low.toFixed(2) + ')' : '',
             isRapid5m ? '5分钟急动 ' + (row.delta5mPct >= 0 ? '+' : '') + row.delta5mPct.toFixed(2) + '%' : '',
-            isFreshStrike ? '实时新破击球线 ≤' + sz.toFixed(2) : '',
+            isFreshStrikeNow ? '实时新破击球线 ≤' + sz.toFixed(2) : '',
+            isFreshStrikeLow ? '盘中刺破击球线 (最低' + row.low.toFixed(2) + '≤' + sz.toFixed(2) + ')' : '',
             isPeerDiv ? '背离同行 ' + row.relVsPeersPct.toFixed(2) + 'pct' : '',
           ].filter(Boolean),
           verdict: verdict,
-          verdictLabel: verdict === 'strike' ? '实时新跌入黄金击球区' : '盘中实时异动触发',
+          verdictLabel: vLabel,
           peerSummary: '同行均值 ' + (row.peerAvgChgPct >= 0 ? '+' : '') + row.peerAvgChgPct.toFixed(2) + '%（偏离 ' + (row.relVsPeersPct >= 0 ? '+' : '') + row.relVsPeersPct.toFixed(2) + 'pct）',
           cause: '⚡ 浏览器实时行情直连率先捕获异动（云端 GitHub 巡检正自动并发检索外媒英文与交易所公告，下一周期自动补齐深度归因）。核心敏感敞口提示：' + (row.exposureNote || row.coreThesis || ''),
           impact: '现价 ' + row.price.toFixed(2) + ccy + '｜12M基准目标 ' + tb.toFixed(2) + ccy + '｜击球锚 ≤' + sz.toFixed(2) + ccy + '｜实时含息空间 ' + (ic.upsideInclDivPct >= 0 ? '+' : '') + ic.upsideInclDivPct.toFixed(1) + '%（赔率 ' + ic.liveOddsRatio.toFixed(2) + ':1）',
@@ -678,6 +702,10 @@
       ? `<span style="background:rgba(139,92,246,0.22);border:1px solid #a78bfa;color:#ddd6fe;border-radius:999px;padding:1.5px 8px;font-size:11px;font-weight:800;">✨ Gemini联网深挖</span>`
       : '';
 
+    const trigBadges = (a.triggers || []).map(function (t) {
+      return `<span style="background:rgba(59,130,246,0.16);border:1px solid rgba(96,165,250,0.38);color:#bfdbfe;border-radius:6px;padding:1.5px 7px;font-size:11px;font-weight:700;">⚡ ${esc(t)}</span>`;
+    }).join('');
+
     return `
       <article class="sr-alert-card v-${esc(v)}" id="alert-${esc(a.alertId || a.code)}">
         <div class="sr-alert-top">
@@ -686,6 +714,7 @@
             <span class="sr-code">${esc(a.code)}</span>
             <span class="sr-pill ${pillCls}">${fmtPct(chg)} · ${esc(a.price)}</span>
             <span class="${vCls}">${vIcon}${esc(a.verdictLabel)}</span>
+            ${trigBadges}
             ${aiBadge}
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
