@@ -115,6 +115,58 @@ def extract_quote_date(qt_str: str) -> str:
     return ""
 
 
+def resolve_intraday_first_trigger_iso(
+    quote_sym: str,
+    day_fmt: str,
+    prev_close: float,
+    sz: float,
+    bf: float,
+    abs_pct: float,
+    is_down_event: bool,
+    fallback_iso: str,
+) -> str:
+    """Query 1-minute intraday series to pinpoint the exact Beijing Time minute when the stock first breached its threshold."""
+    if not quote_sym or prev_close <= 0:
+        return fallback_iso
+    url = f"https://ifzq.gtimg.cn/appstock/app/minute/query?code={urllib.parse.quote(quote_sym)}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        raw = urllib.request.urlopen(req, timeout=5).read().decode("utf-8", errors="ignore")
+        obj = json.loads(raw)
+        mdata = (((obj.get("data") or {}).get(quote_sym) or {}).get("data") or {}).get("data") or []
+        if not mdata:
+            return fallback_iso
+        pts: list[tuple[str, float]] = []
+        for r in mdata:
+            ps = str(r).split()
+            if len(ps) >= 2 and len(ps[0]) == 4 and ps[0].isdigit():
+                pts.append((ps[0], _sf(ps[1])))
+        if not pts:
+            return fallback_iso
+
+        # 1. Exact minute breach of strikeZone, bearFloor, +/-abs_pct, or 2% 5-min jump
+        for idx, (hhmm, px_m) in enumerate(pts):
+            if px_m <= 0:
+                continue
+            chg_m = (px_m - prev_close) / prev_close * 100.0
+            if is_down_event:
+                if (sz > 0 and prev_close > sz and px_m <= sz) or (chg_m <= -abs_pct) or (bf > 0 and px_m <= bf * 1.02 and chg_m <= -1.5):
+                    return f"{day_fmt}T{hhmm[:2]}:{hhmm[2:]}:00+08:00"
+            else:
+                if chg_m >= abs_pct:
+                    return f"{day_fmt}T{hhmm[:2]}:{hhmm[2:]}:00+08:00"
+            if idx >= 5 and pts[idx - 5][1] > 0:
+                d5 = (px_m - pts[idx - 5][1]) / pts[idx - 5][1] * 100.0
+                if (is_down_event and d5 <= -2.0) or (not is_down_event and d5 >= 2.0):
+                    return f"{day_fmt}T{hhmm[:2]}:{hhmm[2:]}:00+08:00"
+
+        # 2. If triggered by an intra-minute tick high/low (e.g. +3.61% peak between minute closes), use the peak/trough minute
+        best_hhmm = min(pts, key=lambda x: x[1])[0] if is_down_event else max(pts, key=lambda x: x[1])[0]
+        return f"{day_fmt}T{best_hhmm[:2]}:{best_hhmm[2:]}:00+08:00"
+    except Exception:
+        return fallback_iso
+
+
 def parse_pubdate_cn(pd_str: str) -> tuple[str, float]:
     if not pd_str:
         return "", 0.0
@@ -623,6 +675,21 @@ def attribute_single_anomaly(
         or (chg < 0 and "冲高" not in trig_joined and "大涨" not in trig_joined)
     )
     alert_id = f"{day_fmt}_{st['code']}_{'DN' if is_down_event else 'UP'}"
+    fallback_iso = ts_now.isoformat(timespec="seconds")
+    prev_first_ts = str((cached_prev_alert or {}).get("firstTriggeredAt") or "").strip()
+    if prev_first_ts and prev_first_ts.startswith(day_fmt):
+        first_trig_iso = prev_first_ts
+    else:
+        first_trig_iso = resolve_intraday_first_trigger_iso(
+            st.get("quoteSymbol", ""),
+            day_fmt,
+            _sf(item.get("prevClose")),
+            sz,
+            bf,
+            3.5,
+            is_down_event,
+            fallback_iso,
+        )
     final_cause = "；".join(cause_parts)
     final_impact = impact
     final_source = " / ".join(dict.fromkeys(sources_used)) or "实时盘面共振与交易所公告核查"
@@ -667,7 +734,9 @@ def attribute_single_anomaly(
 
     return {
         "alertId": alert_id,
-        "timestamp": ts_now.isoformat(timespec="seconds"),
+        "timestamp": first_trig_iso,
+        "firstTriggeredAt": first_trig_iso,
+        "lastUpdatedAt": fallback_iso,
         "tradeDate": day_fmt,
         "code": st["code"],
         "name": st["name"],
@@ -885,7 +954,7 @@ def collect_cloud_state(
     live_alerts: list[dict[str, Any]] = []
     if triggered_candidates:
         import time as _time
-        targets = triggered_candidates[:8]
+        targets = triggered_candidates[:16]
         # Serialize when GEMINI_API_KEY is active so Free Tier RPM limits are respected cleanly
         has_gem_key = bool((os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip())
         if has_gem_key and os.environ.get("SKIP_GEMINI_LIVE") != "1":

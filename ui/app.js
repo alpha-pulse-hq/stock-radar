@@ -70,6 +70,29 @@
     return m ? (m[1] + '-' + m[2] + '-' + m[3]) : '';
   }
 
+  function nowCnIso() {
+    const cnMs = Date.now() + 8 * 3600 * 1000;
+    return new Date(cnMs).toISOString().slice(0, 19) + '+08:00';
+  }
+
+  function formatCnAlertTime(a) {
+    const rawTs = String((a && (a.firstTriggeredAt || a.timestamp)) || '').trim();
+    const tDate = String((a && a.tradeDate) || '').trim();
+    if (rawTs) {
+      const parsed = Date.parse(rawTs);
+      if (!isNaN(parsed)) {
+        const cnIso = new Date(parsed + 8 * 3600 * 1000).toISOString();
+        const dPart = tDate || cnIso.slice(0, 10);
+        const hmPart = cnIso.slice(11, 16);
+        return dPart + ' ' + hmPart;
+      }
+      if (rawTs.length >= 16) {
+        return (tDate || rawTs.slice(0, 10)) + ' ' + rawTs.slice(11, 16);
+      }
+    }
+    return tDate;
+  }
+
   function esc(s) {
     return String(s ?? '').replace(/[&<>"']/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
@@ -294,7 +317,7 @@
     quoteDates.sort();
     const activeMarketDate = quoteDates.length
       ? quoteDates[quoteDates.length - 1]
-      : (data.activeMarketDate || new Date().toISOString().slice(0, 10));
+      : (data.activeMarketDate || nowCnIso().slice(0, 10));
     data.activeMarketDate = activeMarketDate;
 
     // Archive and purge stale cross-day liveAlerts (e.g. yesterday's closing alerts left in an overnight snapshot)
@@ -413,9 +436,14 @@
         const vLabel = isFreshStrikeNow
           ? '实时新跌入黄金击球区'
           : (isFreshStrikeLow ? '盘中触达击球区 · 探底回升' : '盘中实时异动触发');
+        const prevLoc = localSessionAlerts[aid];
+        const trigIso = (prevLoc && (prevLoc.firstTriggeredAt || prevLoc.timestamp))
+          ? (prevLoc.firstTriggeredAt || prevLoc.timestamp)
+          : nowCnIso();
         const locAlert = {
           alertId: aid,
-          timestamp: new Date().toISOString(),
+          timestamp: trigIso,
+          firstTriggeredAt: trigIso,
           tradeDate: activeMarketDate,
           code: row.code,
           name: row.name,
@@ -571,8 +599,7 @@
         const liveQ = await fetchLiveQuotesJsonp(syms);
         const hit = applyLiveQuotesToData(state.data, liveQ);
         if (hit) {
-          const now = new Date();
-          state.lastQuoteLiveAt = now.toTimeString().slice(0, 8);
+          state.lastQuoteLiveAt = nowCnIso().slice(11, 19);
         }
         evaluateAndNotifyAlerts(state.data.liveAlerts || []);
       }
@@ -719,7 +746,7 @@
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
             <button type="button" class="sr-btn" style="padding:3px 8px;font-size:11px;" data-copy-ai="${esc(a.code)}" title="复制带盘面同行分化与已抓线索的深度追问词，可一键粘贴给 Gemini">💬 复制深度追问</button>
-            <span class="txt-muted" style="font-size:11.5px;">${esc((a.tradeDate || '') + ' ' + String(a.timestamp || '').slice(11, 16))}</span>
+            <span class="txt-muted" style="font-size:11.5px;">${esc(formatCnAlertTime(a))}</span>
           </div>
         </div>
         <div class="sr-kv"><strong>📊 盘面共振指纹：</strong>${esc(a.peerSummary || '')}</div>
