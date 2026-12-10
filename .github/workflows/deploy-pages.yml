@@ -53,6 +53,9 @@ jobs:
         with:
           path: public_site
 
+      - name: Wait for artifact index consistency
+        run: sleep 4
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
