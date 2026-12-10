@@ -1009,6 +1009,24 @@ def collect_cloud_state(
             live_alerts.append(kept)
             live_codes_now.add(h["code"])
 
+    def _alert_sort_ts(a: dict[str, Any]) -> tuple[float, str]:
+        raw_t = str(a.get("firstTriggeredAt") or a.get("timestamp") or "").strip()
+        if raw_t:
+            try:
+                return (dt.datetime.fromisoformat(raw_t.replace("Z", "+00:00")).timestamp(), str(a.get("code", "")))
+            except Exception:
+                pass
+        td = str(a.get("tradeDate") or "").strip()
+        if td:
+            try:
+                return (dt.datetime.fromisoformat(f"{td}T00:00:00+08:00").timestamp(), str(a.get("code", "")))
+            except Exception:
+                pass
+        return (0.0, str(a.get("code", "")))
+
+    # Sort live_alerts strictly by trigger time descending (newest at the very top)
+    live_alerts.sort(key=_alert_sort_ts, reverse=True)
+
     # Merge live_alerts into persistent multi-day alertHistory (dedup by alertId or sessionSlot+code)
     hist_by_key: dict[str, dict[str, Any]] = {}
     for h in prev_history:
@@ -1019,7 +1037,7 @@ def collect_cloud_state(
 
     merged_history = sorted(
         hist_by_key.values(),
-        key=lambda x: str(x.get("timestamp", "")),
+        key=_alert_sort_ts,
         reverse=True,
     )[:400]
 

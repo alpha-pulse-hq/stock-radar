@@ -93,6 +93,20 @@
     return tDate;
   }
 
+  function alertTriggerEpochMs(a) {
+    const rawTs = String((a && (a.firstTriggeredAt || a.timestamp)) || '').trim();
+    if (rawTs) {
+      const parsed = Date.parse(rawTs);
+      if (!isNaN(parsed)) return parsed;
+    }
+    const td = String((a && a.tradeDate) || '').trim();
+    if (td) {
+      const p2 = Date.parse(td + 'T00:00:00+08:00');
+      if (!isNaN(p2)) return p2;
+    }
+    return 0;
+  }
+
   function esc(s) {
     return String(s ?? '').replace(/[&<>"']/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
@@ -345,7 +359,7 @@
     data.liveAlerts = currentDayCloudAlerts;
     data.alertHistory = Object.keys(histMap)
       .map(function (k) { return histMap[k]; })
-      .sort(function (a, b) { return String(b.timestamp || '').localeCompare(String(a.timestamp || '')); })
+      .sort(function (a, b) { return alertTriggerEpochMs(b) - alertTriggerEpochMs(a); })
       .slice(0, 400);
 
     const cloudAlertCodes = new Set(currentDayCloudAlerts.map(function (a) { return a.code; }));
@@ -503,6 +517,9 @@
 
     if (newlyTriggeredLocal.length > 0) {
       data.liveAlerts = newlyTriggeredLocal.concat(data.liveAlerts || []);
+    }
+    if (Array.isArray(data.liveAlerts)) {
+      data.liveAlerts.sort(function (a, b) { return alertTriggerEpochMs(b) - alertTriggerEpochMs(a); });
     }
 
     // Rebuild strikePool sorted by liveOddsRatio
@@ -778,11 +795,14 @@
   }
 
   function renderIntradayView(d) {
-    const alerts = (d.liveAlerts || []).filter(function (a) {
-      if (!state.search.trim()) return true;
-      const q = state.search.trim().toLowerCase();
-      return [a.code, a.name, a.cause, a.impact, a.verdictLabel].join(' ').toLowerCase().indexOf(q) > -1;
-    });
+    const alerts = (d.liveAlerts || [])
+      .slice()
+      .sort(function (a, b) { return alertTriggerEpochMs(b) - alertTriggerEpochMs(a); })
+      .filter(function (a) {
+        if (!state.search.trim()) return true;
+        const q = state.search.trim().toLowerCase();
+        return [a.code, a.name, a.cause, a.impact, a.verdictLabel].join(' ').toLowerCase().indexOf(q) > -1;
+      });
     const strikes = d.strikePool || [];
 
     return `
@@ -922,7 +942,9 @@
   }
 
   function renderHistoryView(d) {
-    let list = (d.alertHistory || []).slice();
+    let list = (d.alertHistory || [])
+      .slice()
+      .sort(function (a, b) { return alertTriggerEpochMs(b) - alertTriggerEpochMs(a); });
     const q = state.search.trim().toLowerCase();
     if (q) {
       list = list.filter(function (a) {
