@@ -348,6 +348,7 @@ def compute_live_ic(st: dict[str, Any], px: float) -> dict[str, Any]:
 _CACHED_GEMINI_MODELS: list[str] = []
 _WORKING_GEMINI_MODEL: str = ""
 _LAST_GEMINI_DIAG: str = ""
+_SEARCH_TOOL_COOLDOWN_UNTIL: dict[str, float] = {}
 
 
 def discover_gemini_flash_models(api_key: str) -> list[str]:
@@ -445,9 +446,17 @@ def call_gemini_grounded_attribution(
     models = ([_WORKING_GEMINI_MODEL] if _WORKING_GEMINI_MODEL else []) + [
         m for m in discover_gemini_flash_models(api_key) if m != _WORKING_GEMINI_MODEL
     ]
-    # Pass 1: Full Google Search Grounding (`tools: [{"googleSearch": {}}]`); Pass 2: Pure LLM synthesis fallback if Search tool quota is 0
+    now_epoch = now_cn().timestamp()
+    # Pass 1: Full Google Search Grounding (`tools: [{"googleSearch": {}}]`), skipping models on 30m search-tool quota cooldown so 0 RPM is wasted
+    # Pass 2: Pure LLM synthesis fallback using freshly harvested EN/ZH RSS + Official Filings
     for use_search in (True, False):
-        for model_name in models:
+        for idx_m, model_name in enumerate(models):
+            if use_search:
+                if _SEARCH_TOOL_COOLDOWN_UNTIL.get(model_name, 0.0) > now_epoch:
+                    continue
+                # Try at most top 2 models for search grounding per call to avoid burning 5 RPM on 429s
+                if idx_m >= 2:
+                    break
             payload_dict: dict[str, Any] = {
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                 "generationConfig": {"temperature": 0.2},
@@ -482,8 +491,7 @@ def call_gemini_grounded_attribution(
                     if w.get("uri"):
                         g_links.append({"title": w.get("title") or "Google Grounded Source", "link": w["uri"]})
 
-                if use_search:
-                    _WORKING_GEMINI_MODEL = model_name
+                _WORKING_GEMINI_MODEL = model_name
                 tag_prefix = "✨ [Gemini 联网多跳溯源]" if use_search else "✨ [Gemini 智能归因合成]"
                 _LAST_GEMINI_DIAG = f"ok:{model_name}:search={use_search}"
                 return {
@@ -501,6 +509,8 @@ def call_gemini_grounded_attribution(
                     err_body = he.read().decode("utf-8", errors="ignore")[:240]
                 except Exception:
                     pass
+                if use_search and he.code in (400, 403, 404, 429):
+                    _SEARCH_TOOL_COOLDOWN_UNTIL[model_name] = now_epoch + 1800.0
                 _LAST_GEMINI_DIAG = f"http_{he.code}:{model_name}:s={use_search}:{err_body}"
                 continue
             except Exception as exc:
@@ -883,6 +893,10 @@ def collect_cloud_state(
 
         if peer_rows and abs(rel_alpha) >= rel_pct and abs(chg) >= 2.2:
             triggers.append(f"背离同行 {rel_alpha:+.2f}pct")
+        elif peer_rows and (hi_chg - peer_avg >= rel_pct and hi_chg >= 2.2):
+            triggers.append(f"盘中逆势领涨同行 +{hi_chg - peer_avg:.2f}pct (最高{hi_chg:+.2f}%)")
+        elif peer_rows and (lo_chg - peer_avg <= -rel_pct and lo_chg <= -2.2):
+            triggers.append(f"盘中跑输同行 {lo_chg - peer_avg:+.2f}pct (最低{lo_chg:+.2f}%)")
 
         if sz > 0 and px <= sz and prev_c > sz:
             triggers.append(f"新破击球线 ≤{sz:.2f}")
@@ -964,12 +978,12 @@ def collect_cloud_state(
                 cand_aid = _make_cand_aid(item, d_fmt)
                 prev_a = prev_alert_by_key.get(cand_aid)
                 is_cached = bool(prev_a and prev_a.get("aiPowered"))
-                if not is_cached and new_gem_calls >= 3:
-                    # Defer extra newly triggered stocks to next 5-min tick to protect Free Tier 5 RPM limit
+                if not is_cached and new_gem_calls >= 14:
+                    # Defer remaining uncached stocks beyond 14 to next 5-min tick
                     os.environ["SKIP_GEMINI_LIVE"] = "1"
                 try:
                     if not is_cached and new_gem_calls > 0:
-                        _time.sleep(3.2)
+                        _time.sleep(4.0)
                     res_a = attribute_single_anomaly(item, stocks_cfg[item["code"]], prev_a)
                     live_alerts.append(res_a)
                     if not is_cached and res_a.get("aiPowered"):

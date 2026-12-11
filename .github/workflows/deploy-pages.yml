@@ -2,8 +2,8 @@ name: Deploy Private Stock Radar Pages
 
 on:
   schedule:
-    # Clean 20-min slots across A-share & HK trading hours (matching X-Polymarket Radar update-radar.yml)
-    - cron: '12,32,52 0-8 * * 1-5'
+    # Exact 20-min schedule matching X-Polymarket Radar update-radar.yml
+    - cron: '12,32,52 * * * *'
   push:
     branches: [main]
   workflow_dispatch:
@@ -37,7 +37,7 @@ jobs:
 
       - name: Build AES-256-GCM encrypted static site
         env:
-          SKIP_GEMINI_LIVE: '1'
+          AUTO_GEMINI_FALLBACK_ONLY: '1'
           STOCK_RADAR_PASSCODE: ${{ secrets.STOCK_RADAR_PASSCODE }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GITHUB_REPOSITORY: ${{ github.repository }}

@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 LOCAL_PASS_FILE = PROJECT_ROOT / ".local_passcode"
 PBKDF2_ITERATIONS = 150_000
-UI_BUILD_VERSION = "2026.12.10.v4"
+UI_BUILD_VERSION = "2026.12.11.v5"
 
 
 def get_passcode(explicit: str | None = None) -> str:

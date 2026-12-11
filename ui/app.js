@@ -4,7 +4,7 @@
   const PASS_STORE_KEY = 'sr_vault_pass_v1';
   const SEEN_ALERTS_KEY = 'sr_seen_alerts_v1';
   const PREFS_KEY = 'sr_user_prefs_v1';
-  const UI_BUILD_VERSION = '2026.12.10.v4';
+  const UI_BUILD_VERSION = '2026.12.11.v5';
 
   function loadPrefs() {
     try {

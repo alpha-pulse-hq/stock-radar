@@ -37,14 +37,20 @@ def is_trading_window(d: dt.datetime) -> bool:
     if d.weekday() >= 5:
         return False
     hm = d.hour * 100 + d.minute
-    return 830 <= hm <= 1625
+    return 825 <= hm <= 1625
 
 
-def is_preopen_warmup_window(d: dt.datetime) -> bool:
-    if d.weekday() >= 5:
-        return False
-    hm = d.hour * 100 + d.minute
-    return 655 <= hm < 830
+def is_weekend_deep_sleep(d: dt.datetime) -> bool:
+    """Only release runners on Saturday 01:00 -> Sunday 20:00 CST.
+    From Sunday 20:00 through Friday 16:30 CST, runners hold their full 5.5h shift (sleeping silently with 0 API calls overnight)
+    so overnight runners bridge straight across GitHub's morning UTC cron droughts without ever dropping morning open!
+    """
+    wd = d.weekday()
+    if wd == 5 and d.hour >= 1:
+        return True
+    if wd == 6 and d.hour < 20:
+        return True
+    return False
 
 
 def purge_jsdelivr_live_cache() -> bool:
@@ -146,41 +152,48 @@ def run_patrol(iterations: int, interval_sec: int, force: bool = False) -> None:
         flush=True,
     )
 
-    if not force and is_preopen_warmup_window(now_cn()):
-        target_open = now_cn().replace(hour=8, minute=30, second=5, microsecond=0)
-        wait_sec = max(0, int((target_open - now_cn()).total_seconds()))
-        print(f"[{now_cn().isoformat()}] Pre-open warm-up runner acquired early; waiting {wait_sec}s until 08:30 CST trading window...", flush=True)
-        time.sleep(wait_sec)
+    if not force and is_weekend_deep_sleep(now_cn()):
+        print(f"[{now_cn().isoformat()}] Weekend deep sleep window; exiting cleanly with 0 API calls.", flush=True)
+        return
 
+    did_offhours_sync = False
     for idx in range(iterations):
         t0 = time.time()
         cur_dt = now_cn()
-        if idx > 0 and not force and not is_trading_window(cur_dt):
-            print(f"[{cur_dt.isoformat()}] Outside A/HK trading window (08:30–16:25 CST Mon-Fri); ending patrol shift cleanly.", flush=True)
+        if not force and is_weekend_deep_sleep(cur_dt):
+            print(f"[{cur_dt.isoformat()}] Entered weekend deep sleep; ending shift cleanly.", flush=True)
             break
 
-        try:
-            remote_latest = restore_prev_state_from_live_branch(pw)
-            if remote_latest is not None:
-                prev_state = remote_latest
-            state = collect_cloud_state(passcode=pw, prev_state=prev_state)
-            prev_state = state
-            enc_obj = encrypt_json(state, pw)
-            enc_str = json.dumps(enc_obj, ensure_ascii=False)
-            pushed = publish_encrypted_live_branch(enc_str)
-            print(
-                f"[{now_cn().strftime('%H:%M:%S')}] Tick {idx+1}/{iterations}: pool={state['poolCount']}, "
-                f"anomalies={state['activeAnomalyCount']}, inStrike={state['inStrikeCount']}, "
-                f"history={len(state['alertHistory'])}, pushed_live={pushed}",
-                flush=True,
-            )
-        except Exception as exc:
-            print(f"[{now_cn().isoformat()}] Tick {idx+1}/{iterations} transient error ({type(exc).__name__}): {exc}", flush=True)
+        in_trade = is_trading_window(cur_dt)
+        if force or in_trade or not did_offhours_sync:
+            try:
+                remote_latest = restore_prev_state_from_live_branch(pw)
+                if remote_latest is not None:
+                    prev_state = remote_latest
+                state = collect_cloud_state(passcode=pw, prev_state=prev_state)
+                prev_state = state
+                enc_obj = encrypt_json(state, pw)
+                enc_str = json.dumps(enc_obj, ensure_ascii=False)
+                pushed = publish_encrypted_live_branch(enc_str)
+                if not in_trade:
+                    did_offhours_sync = True
+                print(
+                    f"[{now_cn().strftime('%H:%M:%S')}] Tick {idx+1}/{iterations} ({'LIVE' if (in_trade or force) else 'WARM-INIT'}): "
+                    f"pool={state['poolCount']}, anomalies={state['activeAnomalyCount']}, inStrike={state['inStrikeCount']}, "
+                    f"history={len(state['alertHistory'])}, geminiDiag={state.get('geminiDiag','')[:60]}, pushed_live={pushed}",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[{now_cn().isoformat()}] Tick {idx+1}/{iterations} transient error ({type(exc).__name__}): {exc}", flush=True)
+        else:
+            if idx % 6 == 0:
+                print(
+                    f"[{cur_dt.strftime('%H:%M:%S')}] Tick {idx+1}/{iterations} (STANDBY-HOLD): "
+                    f"holding runner warm across off-hours (0 API calls) until 08:25 CST open...",
+                    flush=True,
+                )
 
         if idx + 1 < iterations:
-            if not force and not is_trading_window(now_cn()):
-                print(f"[{now_cn().isoformat()}] Trading session closed; ending shift cleanly.", flush=True)
-                break
             elapsed = time.time() - t0
             sleep_s = max(15.0, float(interval_sec) - elapsed)
             time.sleep(sleep_s)

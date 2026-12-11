@@ -37,7 +37,19 @@ FAVICON_DATA_URI = (
 def build_site(out_dir: pathlib.Path | None = None, passcode: str | None = None) -> pathlib.Path:
     pw = get_passcode(passcode)
     prev_state = restore_prev_state_from_live_branch(pw)
+    # If running in deploy-pages workflow, skip Gemini ONLY if live-data patrol updated within the last 12 minutes;
+    # otherwise automatically activate Gemini as a self-healing backup attribution engine!
+    if os.environ.get("AUTO_GEMINI_FALLBACK_ONLY") == "1" and prev_state and isinstance(prev_state, dict):
+        try:
+            import datetime as dt
+            from cloud_engine import now_cn
+            pf_dt = dt.datetime.fromisoformat(str(prev_state.get("fetchedAt", "")))
+            if abs((now_cn() - pf_dt).total_seconds()) <= 720:
+                os.environ["SKIP_GEMINI_LIVE"] = "1"
+        except Exception:
+            pass
     state = collect_cloud_state(passcode=pw, prev_state=prev_state)
+    os.environ.pop("SKIP_GEMINI_LIVE", None)
     enc_envelope = encrypt_json(state, pw)
     enc_json_str = json.dumps(enc_envelope, ensure_ascii=False)
 
